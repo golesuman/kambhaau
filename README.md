@@ -13,7 +13,7 @@ total_landed_cost = sum(price × qty) + round_trip_km × travel_rate
 ```
 
 - **Bilingual autocomplete** (`chaamal`, `chamal`, `चामल`, `jeera masino` find Jeera Masino Rice)
-- **Nearby shop discovery** (PostGIS geometry + GIST index; Redis GEO opt-in)
+- **Nearby shop discovery** (PostGIS `GEOGRAPHY(Point,4326)` + GIST index; Redis GEO opt-in)
 - **Basket landed-cost optimization** — complete single-mart ranking, partial
   options (max 5, never mixed with complete), best 2-stop split with savings math
 - **Voice/photo ingestion** — deterministic local extractor, PII redaction,
@@ -83,23 +83,30 @@ thin: validate → call a manager/service → serialize.
 ```sh
 cd kambhaau-django
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python -r requirements.txt
+uv pip install --python .venv/bin/python -r requirements-dev.txt   # runtime + test tooling
 
 # 1. Tests (SQLite in-memory, no external services)
 DJANGO_SETTINGS_MODULE=config.settings.test .venv/bin/python -m pytest -q
 
 # 2. Local dev server on SQLite (manage.py defaults to config.settings.local)
+#    Local settings fail closed: pick ONE explicit opt-in before running:
+#      export ALLOW_INSECURE_DEV=true          # dev-only shortcuts (see below)
+#    or export DJANGO_SECRET_KEY="$(openssl rand -hex 32)"
+export ALLOW_INSECURE_DEV=true
 DJANGO_DB_ENGINE=django.db.backends.sqlite3 .venv/bin/python manage.py migrate
 DJANGO_DB_ENGINE=django.db.backends.sqlite3 .venv/bin/python manage.py seed_staples
-DJANGO_DB_ENGINE=django.db.backends.sqlite3 .venv/bin/python manage.py runserver 0.0.0.0:8000
+DJANGO_DB_ENGINE=django.db.backends.sqlite3 .venv/bin/python manage.py runserver 127.0.0.1:8000
 curl http://127.0.0.1:8000/health
 curl 'http://127.0.0.1:8000/api/v1/search?q=chaamal&limit=5'
 ```
 
-Local settings default to `DEBUG=True`, `ALLOW_INSECURE_DEV=True` (JSON fake
-uploads and tokenless admin writes when `ADMIN_TOKEN` is unset), and a dev-only
-`SECRET_KEY` when `DJANGO_SECRET_KEY` is unset. They are never used by
-`config.wsgi`/`config.asgi` or the container image.
+Local settings default to `DEBUG=True` but **not** to insecure mode: without
+`DJANGO_SECRET_KEY` or an explicit `ALLOW_INSECURE_DEV=true`, `manage.py` exits
+with an instructive `RuntimeError`. `ALLOW_INSECURE_DEV=true` is the only mode
+that enables the dev `SECRET_KEY` fallback, JSON fake uploads, and tokenless
+admin writes when `ADMIN_TOKEN` is unset. Local settings are never used by
+`config.wsgi`/`config.asgi` or the container image. `requirements.txt` holds
+runtime dependencies only; `requirements-dev.txt` adds pytest tooling.
 
 Against a local PostgreSQL with the ops image/extension set, omit
 `DJANGO_DB_ENGINE` (defaults: `POSTGRES_HOST=localhost`, user/db/password
@@ -109,11 +116,20 @@ Against a local PostgreSQL with the ops image/extension set, omit
 
 ```sh
 cp .env.example .env
+chmod 600 .env
+# .env.example ships CHANGE-ME placeholders; production settings reject them.
+sed -i \
+  -e "s|^DJANGO_SECRET_KEY=.*|DJANGO_SECRET_KEY=$(openssl rand -hex 32)|" \
+  -e "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=$(openssl rand -hex 24)|" \
+  -e "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$(openssl rand -hex 24)|" \
+  -e "s|^POSTGRES_REPLICATION_PASSWORD=.*|POSTGRES_REPLICATION_PASSWORD=$(openssl rand -hex 24)|" \
+  .env
 docker compose up -d --build
 curl http://127.0.0.1:8000/health                # {"status": "ok"}
 docker compose exec web python manage.py seed_staples
 docker compose --env-file .env.example config --quiet                  # validate only
 docker compose --env-file .env.example --profile replica config --quiet
+docker compose --env-file .env.example --profile caddy config --quiet
 ```
 
 Services: `postgres-primary` (PostgreSQL 16 + PostGIS + pg_trgm + pgvector +
@@ -128,10 +144,10 @@ read indexes once before Gunicorn starts.
 
 | Module | Used by | Behaviour |
 | --- | --- | --- |
-| `base.py` | imported by all | Apps, middleware, DB builder (`build_databases`), DRF JSON-only config + error handler, CORS, runtime knobs, locked cost constants, logging. Never sets a usable `SECRET_KEY`. |
-| `local.py` | `manage.py` default | `DEBUG=True` by default, hosts `localhost,127.0.0.1`, console logging, `ALLOW_INSECURE_DEV=True` by default (secret fallback only in that mode). Always single-database: strips any replica alias and installs no router. |
+| `base.py` | imported by all | Apps, middleware, DB builder (`build_databases`), DRF JSON-only config + error handler, CORS, runtime knobs, logging. Never sets a usable `SECRET_KEY`. Locked domain constants live in `services/optimizer.py` (travel rates/cap) and `services/matcher.py` (match threshold/embedding dim). |
+| `local.py` | `manage.py` default | `DEBUG=True` by default, hosts `localhost,127.0.0.1`, console logging, `ALLOW_INSECURE_DEV=False` by default (fail closed: set `DJANGO_SECRET_KEY` or explicitly opt in with `ALLOW_INSECURE_DEV=true`). Always single-database: strips any replica alias and installs no router. |
 | `test.py` | pytest (`pyproject.toml`) | `DEBUG=False`, fixed test key, SQLite `:memory:`, `ALLOW_INSECURE_DEV=True`, pinned knobs, search cache TTL `0` (tests enable it explicitly with `override_settings`/`settings`). Single database, no router. |
-| `production.py` | `config.wsgi`, `config.asgi`, container | `DEBUG=False`, `ALLOW_INSECURE_DEV=False` forced, requires `DJANGO_SECRET_KEY` (≥32 chars, rejects `CHANGE-ME` placeholders), requires `DJANGO_ALLOWED_HOSTS` (rejects empty or `*`), secure TLS/HSTS/cookie defaults driven by env, installs `PrimaryReplicaRouter` only when a replica alias exists. |
+| `production.py` | `config.wsgi`, `config.asgi`, container | `DEBUG=False`, `ALLOW_INSECURE_DEV=False` forced; requires `DJANGO_SECRET_KEY` (≥32 chars) and `ADMIN_TOKEN` (≥16 chars), both rejecting placeholder markers (`change-me`, `dev-only`, `example`, `insecure`, `todo`, …); requires `DJANGO_ALLOWED_HOSTS` (rejects empty or `*`); secure TLS/HSTS/cookie defaults driven by env; installs `PrimaryReplicaRouter` only when a replica alias exists. |
 
 `manage.py` default: `config.settings.local`. `wsgi.py`/`asgi.py` default:
 `config.settings.production`. An explicit `DJANGO_SETTINGS_MODULE` always wins.
@@ -236,11 +252,11 @@ Compose demo and `.env.production.example` for production placeholders).
 | Variable | Default | Notes |
 | --- | --- | --- |
 | `DJANGO_SETTINGS_MODULE` | local via `manage.py`, production via wsgi/asgi/container | pick settings module |
-| `DJANGO_SECRET_KEY` | required in production; dev fallback only in local when `ALLOW_INSECURE_DEV` | ≥32 chars in production; `CHANGE-ME` rejected |
-| `DJANGO_ALLOWED_HOSTS` | `localhost,127.0.0.1` (local) | comma list; required in production, no `*`; include `127.0.0.1,localhost` for container/loopback probes |
+| `DJANGO_SECRET_KEY` | required (no default) | ≥32 chars outside dev; placeholder markers rejected in production; local dev `SECRET_KEY` fallback only when `ALLOW_INSECURE_DEV=true` |
+| `DJANGO_ALLOWED_HOSTS` | `localhost,127.0.0.1` (local); required in production | comma list; production rejects empty or `*`; include `127.0.0.1,localhost` for container/loopback probes |
 | `DJANGO_DEBUG` | `True` local / `False` else | production forces `False` |
-| `ALLOW_INSECURE_DEV` | `True` local, `False` base/production | JSON fake uploads + tokenless writes when `ADMIN_TOKEN` unset; production forces off |
-| `ADMIN_TOKEN` | empty | `X-Admin-Token` gate; unset ⇒ 503 outside dev |
+| `ALLOW_INSECURE_DEV` | `False` everywhere by default (explicit opt-in; test settings force `True`) | enables JSON/octet-stream fake uploads, tokenless admin writes when `ADMIN_TOKEN` unset, and local dev `SECRET_KEY` fallback; production forces off |
+| `ADMIN_TOKEN` | empty | `X-Admin-Token` gate; unset ⇒ 503 outside dev; production requires ≥16 chars with no placeholder markers |
 | `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | comma list; methods GET/POST/OPTIONS, headers Content-Type/X-Admin-Token, credentials off |
 | `POSTGRES_HOST` / `POSTGRES_PORT` / `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | `localhost` / `5432` / `kambhaau` / `kambhaau` / `kambhaau` | primary connection |
 | `POSTGRES_HOST_PORT` | `5432` | Compose loopback port only |
@@ -273,9 +289,10 @@ Compose demo and `.env.production.example` for production placeholders).
 .venv/bin/python -m pytest -q                 # full suite (pytest.ini points at config.settings.test)
 .venv/bin/python -m pytest tests/test_api.py -q
 DJANGO_SETTINGS_MODULE=config.settings.test .venv/bin/python manage.py check
-DJANGO_SETTINGS_MODULE=config.settings.local .venv/bin/python manage.py check
+ALLOW_INSECURE_DEV=true DJANGO_SETTINGS_MODULE=config.settings.local .venv/bin/python manage.py check
 DJANGO_SETTINGS_MODULE=config.settings.production \
   DJANGO_SECRET_KEY=ci-only-secret-key-0123456789abcdef0123456789abcdef \
+  ADMIN_TOKEN=ci-only-admin-token-0123456789abcdef \
   DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1 SECURE_SSL_REDIRECT=false \
   .venv/bin/python manage.py check
 ```
@@ -283,6 +300,42 @@ DJANGO_SETTINGS_MODULE=config.settings.production \
 The suite uses `pytest-django`, in-memory SQLite, real model rows created via
 factories in `tests/conftest.py`, a fake Redis GEO client, a fake Meilisearch
 client, and a loopback-closed OSRM port — no external services or network.
+
+### PostgreSQL integration tests (opt-in, not run by default)
+
+`tests/integration/` holds `@pytest.mark.integration` tests for the
+PostgreSQL-only paths: migration 0002 DDL (extensions, generated `search_tsv`,
+`kambhaau_alias_text` scalar/NULL safety, GIN/trgm/HNSW/GIST indexes, location
+trigger), prefix + trigram search, PostGIS nearby, basket optimize through real
+PostgreSQL, `seed_staples` real run counts, and — when a standby is configured —
+`pg_stat_replication` streaming plus router-selected reads on the replica with
+writes staying on the primary. They are skipped unless `POSTGRES_HOST` (or
+`INTEGRATION_DB=1`) is set together with the integration settings module:
+
+```sh
+# 1. Start the Compose primary (owner-run; pytest never starts Docker itself)
+docker compose up -d postgres-primary redis
+
+# 2. Run the integration tests with the same POSTGRES_* credentials as Compose
+#    (POSTGRES_HOST=localhost; POSTGRES_DB/USER default kambhaau; POSTGRES_PORT
+#    default 5432; POSTGRES_PASSWORD = the value in your .env)
+POSTGRES_HOST=localhost POSTGRES_PASSWORD=<from .env> \
+DJANGO_SETTINGS_MODULE=config.settings.integration \
+  .venv/bin/python -m pytest -m integration -q
+
+# Optional replica tests (streaming standby on host port 5433):
+docker compose --profile replica up -d postgres-replica
+POSTGRES_HOST=localhost POSTGRES_REPLICA_HOST=localhost POSTGRES_REPLICA_PORT=5433 \
+  DJANGO_SETTINGS_MODULE=config.settings.integration \
+  .venv/bin/python -m pytest -m integration -q
+```
+
+`config.settings.integration` wires Django to the real PostgreSQL primary from
+the `POSTGRES_*` env (pytest-django creates a throwaway `test_<POSTGRES_DB>`
+database; the Compose `kambhaau` superuser has CREATEDB) and installs
+`PrimaryReplicaRouter` only when `POSTGRES_REPLICA_HOST` is set. Without the env
+vars, the default `pytest -q` run reports every test in `tests/integration/` as
+skipped with the reason.
 
 ## Deployment
 
@@ -293,24 +346,37 @@ SSH deploy key, server bootstrap, `.env`, DNS/Caddy HTTPS, secrets/vars table,
 replica bring-up/promotion, rollback, troubleshooting).
 
 **Status of this repository:** the deployment files were authored and validated
-locally (YAML parse, `bash -n`, `docker compose config`, `docker compose
---profile replica config`). Nothing was pushed, hosted, or SSHed.
+locally (YAML parse, `bash -n`, `docker compose config` for default/replica/caddy
+profiles, `manage.py check` across settings). Unit/API tests are green on SQLite
+(`.venv/bin/python -m pytest -q`); the real-PostgreSQL integration tests under
+`tests/integration/` are provided and skipped by default — see "PostgreSQL
+integration tests (opt-in, not run by default)" above to run them against the
+Compose stack. Nothing was pushed, hosted, or SSHed.
 
 ## Status and limitations
 
 - Synthetic pilot dataset only: 150 staples, 10 Lalitpur shops, 1500 deterministic
   prices (`catalog/pilot_seed.json` holds stable UUIDv7 IDs).
-- Jobs run inline in the API process using an in-process job store; there is no
-  Celery worker. A restart loses pending in-memory jobs.
-- A job whose items all auto-match is marked `completed` during extraction and
-  confirmation is an idempotent no-op, so no prices are written for it (preserved
-  from the original service; flagged as a follow-up).
+- Ingestion jobs are stored in the `ingestion_jobs` table, so any Gunicorn worker
+  can read and confirm a job. Extraction still runs inline in the request process;
+  there is no background queue/worker and no TTL/retention purge (rows are kept in
+  `ingestion_jobs`), so a crash mid-request can leave a `pending`/`processing` row.
+  Raw upload bytes are held in memory during the request and are never written to
+  disk or the database; only redacted item dicts are stored in `raw_extracted_json`.
+- Extraction always leaves non-failed jobs in `needs_review` (auto-matched items are
+  pre-resolved but uncommitted). Confirmation commits prices, history and trust in
+  one transaction, sets `committed_at`, and is an idempotent no-op on replay — even
+  for fully auto-matched jobs.
+- Jobs need a NOT NULL `user_id`; unauthenticated ingestion uses an internal demo
+  submitter row (phone `0000000000`, role `shopper`). Confirm maps that submitter
+  to `submitted_by=NULL` and skips its trust bump.
 - Live AI transcription/extraction adapters are not implemented; the extractor is
   deterministic JSON/transcript parsing.
 - No payments, POS, tax invoices, or IRD/CBMS scope.
 - Meilisearch and Redis GEO are opt-in derived read indexes (defaults off);
-  measurements are in `docs/architecture.md`.
-- Auth is the MVP `X-Admin-Token` operator gate plus a demo placeholder user; real
+  Meilisearch readiness is probed lazily per worker process. Measurements are in
+  `docs/architecture.md`.
+- Auth is the MVP `X-Admin-Token` operator gate plus the demo submitter; real
   phone/OTP auth is future work.
 
 More: [`docs/api-contract.md`](docs/api-contract.md) ·

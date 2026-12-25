@@ -27,21 +27,25 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
 
-      - name: Install dependencies into .venv with uv
+      - name: Install dev dependencies into .venv with uv
         run: |
           uv venv --python 3.12 .venv
-          uv pip install --python .venv/bin/python -r requirements.txt
+          uv pip install --python .venv/bin/python -r requirements-dev.txt
 
       - name: Django system check (test settings)
         run: DJANGO_SETTINGS_MODULE=config.settings.test .venv/bin/python manage.py check
 
-      - name: Django system check (local settings)
-        run: DJANGO_SETTINGS_MODULE=config.settings.local .venv/bin/python manage.py check
+      - name: Django system check (local settings, explicit dev opt-in)
+        env:
+          DJANGO_SETTINGS_MODULE: config.settings.local
+          ALLOW_INSECURE_DEV: "true"
+        run: .venv/bin/python manage.py check
 
       - name: Django system check (production settings, dummy env)
         env:
           DJANGO_SETTINGS_MODULE: config.settings.production
           DJANGO_SECRET_KEY: ci-only-secret-key-0123456789abcdef0123456789abcdef
+          ADMIN_TOKEN: ci-only-admin-token-0123456789abcdef
           DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1
           SECURE_SSL_REDIRECT: "false"
         run: .venv/bin/python manage.py check
@@ -49,7 +53,7 @@ jobs:
       - name: Run test suite
         run: .venv/bin/python -m pytest -q
 
-      - name: Check shell scripts and postgres init scripts parse
+      - name: Check shell scripts parse
         run: |
           for script in \
             scripts/deploy.sh \
@@ -66,3 +70,6 @@ jobs:
 
       - name: Validate docker-compose config (replica profile)
         run: docker compose --env-file .env.example --profile replica config --quiet
+
+      - name: Validate docker-compose config (caddy profile)
+        run: docker compose --env-file .env.example --profile caddy config --quiet

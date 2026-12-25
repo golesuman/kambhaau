@@ -2,7 +2,9 @@
 
 Every runtime knob is an environment variable (see ``.env.example``). Nothing in
 this file weakens security on its own: environment modules decide DEBUG, keys,
-database, and whether the local-only ``ALLOW_INSECURE_DEV`` escape hatch is on.
+database, and whether the opt-in ``ALLOW_INSECURE_DEV`` escape hatch is on.
+Locked domain constants live with their code: travel rates in
+``services/optimizer.py`` and matching constants in ``services/matcher.py``.
 """
 
 from __future__ import annotations
@@ -215,18 +217,6 @@ if ROUTING_PROVIDER not in {"haversine", "osrm"}:
 # explicit MAX_UPLOAD_BYTES check in the ingest view returns a 413 envelope.
 DATA_UPLOAD_MAX_MEMORY_SIZE = MAX_UPLOAD_BYTES + 1_000_000
 FILE_UPLOAD_MAX_MEMORY_SIZE = MAX_UPLOAD_BYTES + 1
-
-# --- Locked cost model constants (NPR) --------------------------------------
-TRAVEL_RATES_NPR_PER_KM = {
-    "walking": 0.0,
-    "motorbike": 4.5,
-    "public_transport": 0.0,
-    "car": 18.0,
-}
-PUBLIC_TRANSPORT_FLAT_NPR = 20.0
-WALKING_CANDIDATE_CAP_KM = 1.5
-MATCH_THRESHOLD = 0.88
-EMBEDDING_DIM = 768
 
 # --- Logging ----------------------------------------------------------------
 LOGGING = {

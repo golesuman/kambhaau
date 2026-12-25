@@ -1,4 +1,4 @@
-"""Meilisearch client mapping and index-sync tests (no live Meilisearch)."""
+"""Meilisearch client mapping, lazy readiness probe and index-sync tests."""
 
 from __future__ import annotations
 
@@ -23,6 +23,11 @@ class FakeClient:
     def __init__(self) -> None:
         self.path = ""
         self.payload: dict = {}
+        self.get_paths: list[str] = []
+
+    def get(self, path: str) -> FakeResponse:
+        self.get_paths.append(path)
+        return FakeResponse(200, {})
 
     def post(self, path: str, json: dict) -> FakeResponse:
         self.path = path
@@ -61,7 +66,33 @@ def test_meili_hits_map_to_unsaved_product_models() -> None:
     assert hits[0].unit_value == 1.0
 
 
-def test_missing_index_returns_none() -> None:
+def test_meili_readiness_is_probed_lazily_once_per_process() -> None:
+    client = FakeClient()
+    index = MeiliProductIndex(client=client)
+
+    assert index.is_ready() is True
+    assert index.is_ready() is True
+
+    assert client.get_paths == [f"/indexes/{INDEX}"]
+
+
+def test_meili_missing_index_probe_is_not_ready() -> None:
+    class MissingIndexClient:
+        def get(self, path: str) -> FakeResponse:
+            return FakeResponse(404, {})
+
+    assert MeiliProductIndex(client=MissingIndexClient()).is_ready() is False
+
+
+def test_meili_probe_failure_is_not_ready() -> None:
+    class BrokenClient:
+        def get(self, path: str) -> FakeResponse:
+            raise RuntimeError("meili down")
+
+    assert MeiliProductIndex(client=BrokenClient()).is_ready() is False
+
+
+def test_missing_index_search_returns_none() -> None:
     class MissingIndexClient:
         def post(self, path: str, json: dict) -> FakeResponse:
             return FakeResponse(404, {})
@@ -75,15 +106,20 @@ class SyncFakeClient:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, object]] = []
+        self.index_created = False
 
     def get(self, path: str) -> FakeResponse:
         self.calls.append(("GET", path, None))
+        if path == f"/indexes/{INDEX}":
+            return FakeResponse(200 if self.index_created else 404, {})
         if path.startswith("/tasks/"):
             return FakeResponse(200, {"status": "succeeded"})
         return FakeResponse(404, {})
 
     def post(self, path: str, json: object) -> FakeResponse:
         self.calls.append(("POST", path, json))
+        if path == "/indexes":
+            self.index_created = True
         return FakeResponse(200, {"taskUid": len(self.calls)})
 
     def patch(self, path: str, json: object) -> FakeResponse:
@@ -102,7 +138,7 @@ def test_rebuild_creates_index_applies_settings_and_uploads_documents() -> None:
     count = index.rebuild(products)
 
     assert count == 2
-    assert index.ready is True
+    assert index.is_ready() is True
     assert ("POST", "/indexes", {"uid": INDEX, "primaryKey": "id"}) in client.calls
     settings_call = next(call for call in client.calls if call[0] == "PATCH")
     assert settings_call[1] == f"/indexes/{INDEX}/settings"

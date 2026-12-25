@@ -1,7 +1,9 @@
 """Local development settings (the ``manage.py`` default).
 
-These are dev-only defaults, never used by ``config.wsgi``/``config.asgi`` or the
-container image (both default to ``config.settings.production``).
+Dev-only conveniences are explicit opt-ins: ``ALLOW_INSECURE_DEV=true`` (JSON
+fake uploads, tokenless admin writes when ``ADMIN_TOKEN`` is unset, dev
+``SECRET_KEY`` fallback) must be set deliberately. Never used by
+``config.wsgi``/``config.asgi`` or the container image.
 """
 
 from __future__ import annotations
@@ -12,18 +14,16 @@ from .base import env_bool, env_csv
 DEBUG = env_bool("DJANGO_DEBUG", True)
 ALLOWED_HOSTS = list(env_csv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1"))
 
-# Local development defaults to the documented dev escape hatch (JSON fake
-# uploads, tokenless admin writes when ADMIN_TOKEN is unset). Set
-# ALLOW_INSECURE_DEV=false to exercise the production gates locally.
-ALLOW_INSECURE_DEV = env_bool("ALLOW_INSECURE_DEV", True)
+# Fail closed like production: insecure development behaviour is opt-in only.
+ALLOW_INSECURE_DEV = env_bool("ALLOW_INSECURE_DEV", False)
 
 if not SECRET_KEY:
     if ALLOW_INSECURE_DEV:
         SECRET_KEY = "dev-only-insecure-key-change-me-local"
     else:
         raise RuntimeError(
-            "DJANGO_SECRET_KEY must be set when ALLOW_INSECURE_DEV is false "
-            "(or set ALLOW_INSECURE_DEV=true for local development)"
+            "DJANGO_SECRET_KEY must be set for local development, or opt in to "
+            "insecure dev mode with ALLOW_INSECURE_DEV=true"
         )
 
 # Local development is always single-database: drop any replica alias that

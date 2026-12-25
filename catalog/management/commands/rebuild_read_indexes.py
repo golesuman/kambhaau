@@ -46,10 +46,11 @@ class Command(BaseCommand):
         from catalog.models import CanonicalProduct
         from services.meili import get_meili_index
 
-        products = (
-            CanonicalProduct.objects.all()
+        # Read indexes are derived from the authoritative primary, never a replica.
+        products = list(
+            CanonicalProduct.objects.using("default")
+            .all()
             .order_by("name_en")[:50_000]
-            .execute_or_fallback()
         )
         index = get_meili_index()
         try:

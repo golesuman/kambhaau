@@ -33,13 +33,17 @@ class Command(BaseCommand):
 
     def handle(self, *args: object, **options: object) -> None:
         data = build_seed_data(count=int(options["count"]))
+        if options["dry_run"]:
+            self.stdout.write(
+                f"Dry run: would seed {len(data.products)} staples, "
+                f"{len(data.shops)} shops, {len(data.prices)} prices "
+                "(synthetic, demo only); no database writes performed."
+            )
+            return
         self.stdout.write(
             f"Seeded {len(data.products)} staples, {len(data.shops)} shops, "
             f"{len(data.prices)} prices (synthetic, demo only)."
         )
-        if options["dry_run"]:
-            self.stdout.write("Dry run: no database writes performed.")
-            return
         with transaction.atomic(using="default"):
             self._upsert_products(data)
             self._upsert_shops(data)

@@ -211,7 +211,6 @@ def test_product_search_candidates_matches_names_and_aliases() -> None:
         aliases=("jeera masino", "chaamal", "chamal", "चामल"),
         name_ne="जीरा मसिनो चामल",
     )
-    make_product("Mustard Oil", name_ne=None, aliases=["tori ko tel"])
 
     for query in ("chaamal", "Chamal", "चामल", "जीरा"):
         assert [
@@ -219,10 +218,22 @@ def test_product_search_candidates_matches_names_and_aliases() -> None:
         ] == [rice.id], query
     assert CanonicalProduct.objects.search_candidates("zzzzzz", 10) == []
 
+
+def test_product_search_candidates_typo_tolerance_without_exact_alias() -> None:
+    # Only alias is "chaamal"; query "chamal" is one letter off and must still match.
+    rice = make_product(
+        "Jeera Masino Rice", name_ne=None, aliases=["chaamal"]
+    )
+    ids = [p.id for p in CanonicalProduct.objects.search_candidates("chamal", 10)]
+    assert ids == [rice.id]
+
+
+def test_product_search_candidates_respects_limit_and_name_order() -> None:
     make_product("Rice A", name_ne=None, aliases=[])
     make_product("Rice B", name_ne=None, aliases=[])
+    make_product("Rice C", name_ne=None, aliases=[])
     limited = CanonicalProduct.objects.search_candidates("rice", 2)
-    assert [p.name_en for p in limited] == ["Jeera Masino Rice", "Rice A"]
+    assert [p.name_en for p in limited] == ["Rice A", "Rice B"]
 
 
 def test_product_search_ranked_overfetches_and_ranks(monkeypatch) -> None:
@@ -251,7 +262,8 @@ def test_product_search_uses_meili_when_ready_and_falls_back(settings, monkeypat
     seen: list[tuple[str, int]] = []
 
     class ReadyIndex:
-        ready = True
+        def is_ready(self) -> bool:
+            return True
 
         def search(self, query: str, limit: int):
             seen.append((query, limit))
@@ -262,7 +274,8 @@ def test_product_search_uses_meili_when_ready_and_falls_back(settings, monkeypat
     assert seen == [("anything", 5)]
 
     class NotReadyIndex:
-        ready = False
+        def is_ready(self) -> bool:
+            return False
 
     monkeypatch.setattr("services.meili.get_meili_index", lambda: NotReadyIndex())
     fallback = CanonicalProduct.objects.search_candidates("chaamal", 5)
@@ -411,6 +424,35 @@ def test_bulk_upsert_with_history_is_atomic() -> None:
     assert PriceHistory.objects.count() == 0
 
 
+def test_write_helpers_ignore_a_chained_replica_alias() -> None:
+    shop = make_shop("A")
+    product_row = make_product("Rice", name_ne=None, aliases=[])
+    user = make_user("9800000077")
+
+    ids = ShopPrice.objects.using("replica").bulk_upsert_with_history(
+        [
+            {
+                "shop_id": str(shop.id),
+                "product_id": str(product_row.id),
+                "price_npr": 88.0,
+                "source_type": "merchant_manual",
+            }
+        ]
+    )
+    assert len(ids) == 1
+    assert ShopPrice.objects.filter(id=ids[0]).exists()
+    assert PriceHistory.objects.count() == 1
+
+    assert User.objects.using("replica").bump_trust(user.id) == 1
+    user.refresh_from_db()
+    assert user.trust_score == 11
+
+    created = Shop.objects.using("replica").register(
+        name="Direct Write", ward_or_area=None, lat=27.671, lng=85.321
+    )
+    assert Shop.objects.using("default").filter(id=created.id).exists()
+
+
 def test_price_history_for_shop_product_orders_newest_first() -> None:
     shop = make_shop("A")
     rice = make_product("Rice", name_ne=None, aliases=[])
@@ -488,7 +530,22 @@ def test_execute_or_fallback_does_not_retry_when_alias_is_primary() -> None:
         def __iter__(self):
             yield "primary-row"
 
+        def using(self, alias: str):
+            raise AssertionError("primary failures must not self-retry")
+
     assert KambhaauQuerySet.execute_or_fallback(PrimaryStub()) == ["primary-row"]
+
+    class FailingPrimaryStub:
+        db = "default"
+
+        def __iter__(self):
+            raise OperationalError("primary down")
+
+        def using(self, alias: str):
+            raise AssertionError("primary failures must not self-retry")
+
+    with pytest.raises(OperationalError):
+        KambhaauQuerySet.execute_or_fallback(FailingPrimaryStub())
 
 
 def test_execute_or_fallback_propagates_non_connection_errors() -> None:

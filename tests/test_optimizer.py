@@ -11,6 +11,7 @@ from services.optimizer import (
     ROAD_TORTUOSITY_FACTOR,
     BasketItemRequest,
     BasketRequest,
+    Point,
     candidate_radius_km,
     haversine_km,
     haversine_route_km,
@@ -387,9 +388,92 @@ def test_stale_flag_on_lines_older_than_staleness_window() -> None:
     assert all(line.is_stale for line in stricter.results[0].lines)
 
 
+def test_split_routing_is_pruned_once_subtotal_cannot_beat_best_total() -> None:
+    products = [product("p1", "Rice"), product("p2", "Oil")]
+    # s1+s2 form a cheap split (subtotal 100); s3+s4 form a valid but expensive
+    # split (subtotal 160). Complete single-mart options exist for all four.
+    shops = [
+        shop("s1", 27.671, 85.321),
+        shop("s2", 27.672, 85.322),
+        shop("s3", 27.673, 85.323),
+        shop("s4", 27.674, 85.324),
+    ]
+    prices = [
+        price("s1", "p1", 50),
+        price("s1", "p2", 60),
+        price("s2", "p1", 60),
+        price("s2", "p2", 50),
+        price("s3", "p1", 80),
+        price("s3", "p2", 95),
+        price("s4", "p1", 95),
+        price("s4", "p2", 80),
+    ]
+    basket = BasketRequest(
+        user_lat=27.67,
+        user_lng=85.32,
+        radius_km=3.0,
+        travel_mode="motorbike",
+        allow_split_stops=True,
+        items=(
+            BasketItemRequest(product_id="p1", qty=1),
+            BasketItemRequest(product_id="p2", qty=1),
+        ),
+    )
+    routed_waypoints: list[list[Point]] = []
+
+    def counting_route(waypoints):
+        routed_waypoints.append(list(waypoints))
+        return fixed_route(waypoints)
+
+    result = optimize_basket(
+        basket, shops, product_map(products), prices, counting_route, now=NOW
+    )
+
+    assert result.best_split is not None
+    assert {stop.shop.id for stop in result.best_split.stops} == {"s1", "s2"}
+    assert result.best_split.item_subtotal == 100.0
+    # 4 complete single-shop routes + only the cheapest split candidate routed;
+    # the 160-subtotal pair is skipped without a route lookup.
+    assert len(routed_waypoints) == 5
+    assert sum(1 for waypoints in routed_waypoints if len(waypoints) == 4) == 1
+
+
+def test_osrm_client_reuses_one_http_client() -> None:
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"routes": [{"distance": 1200.0}]}
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.urls: list[str] = []
+            self.closed = False
+
+        def get(self, url: str, params: dict | None = None) -> FakeResponse:
+            self.urls.append(url)
+            return FakeResponse()
+
+        def close(self) -> None:
+            self.closed = True
+
+    fake_client = FakeClient()
+    router = OSRMRouter("http://osrm.test", 1.0, client=fake_client)  # type: ignore[arg-type]
+    first = router.route([(27.67, 85.32), (27.671, 85.321)])
+    second = router.route([(27.67, 85.32), (27.672, 85.322)])
+
+    assert first.source == "osrm" and first.km == 1.2
+    assert second.source == "osrm"
+    assert len(fake_client.urls) == 2
+    assert fake_client.urls[0].startswith("http://osrm.test/route/v1/driving/")
+    router.close()
+    assert fake_client.closed is True
+
+
 def test_osrm_client_falls_back_without_network() -> None:
-    router = OSRMRouter("http://127.0.0.1:9", timeout=0.01)
-    result = router.route([(27.67, 85.32), (27.671, 85.321), (27.67, 85.32)])
+    with OSRMRouter("http://127.0.0.1:9", timeout=0.01) as router:
+        result = router.route([(27.67, 85.32), (27.671, 85.321), (27.67, 85.32)])
     assert result.source == "haversine_fallback"
     assert result.km == pytest.approx(
         haversine_route_km([(27.67, 85.32), (27.671, 85.321), (27.67, 85.32)])

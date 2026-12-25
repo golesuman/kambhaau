@@ -1,0 +1,6 @@
+# Development/test dependencies (runtime requirements + test tooling).
+# Install with:
+#   uv pip install --python .venv/bin/python -r requirements-dev.txt
+-r requirements.txt
+pytest>=8,<9
+pytest-django>=4.9,<5

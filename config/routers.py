@@ -28,12 +28,14 @@ KNOWN_ALIASES = frozenset({"default", "replica"})
 
 class PrimaryReplicaRouter:
     def db_for_read(self, model: Any, **hints: Any) -> str:
-        instance = hints.get("instance")
-        if instance is not None and instance._state.db:
-            return instance._state.db
+        # An explicit ``using`` hint wins over an instance hint: callers use it
+        # to force a specific database (e.g. read-after-write on the primary).
         using = hints.get("using")
         if using:
             return using
+        instance = hints.get("instance")
+        if instance is not None and instance._state.db:
+            return instance._state.db
         if model._meta.label_lower in READ_MODEL_LABELS:
             return "replica"
         return "default"

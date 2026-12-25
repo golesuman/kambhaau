@@ -13,3 +13,6 @@ DJANGO_SETTINGS_MODULE = "config.settings.test"
 python_files = ["test_*.py"]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "integration: requires a real PostgreSQL database; set POSTGRES_HOST or INTEGRATION_DB=1 and DJANGO_SETTINGS_MODULE=config.settings.integration (see README)",
+]

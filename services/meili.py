@@ -8,6 +8,7 @@ back to the SQL search path.
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Sequence
 from functools import lru_cache
@@ -16,7 +17,10 @@ from typing import Any
 import httpx
 from django.conf import settings
 
+logger = logging.getLogger(__name__)
+
 INDEX = "canonical_products"
+PROBE_TTL_SECONDS = 30.0
 ATTRIBUTES = [
     "id",
     "name_en",
@@ -39,6 +43,7 @@ class MeiliProductIndex:
         api_key: str | None = None,
         timeout: float | None = None,
         client: Any = None,
+        probe_ttl_seconds: float = PROBE_TTL_SECONDS,
     ) -> None:
         base = (
             url or getattr(settings, "MEILI_URL", "http://meilisearch:7700")
@@ -49,7 +54,30 @@ class MeiliProductIndex:
             headers={"Authorization": f"Bearer {key}"},
             timeout=timeout or getattr(settings, "MEILI_TIMEOUT_SECONDS", 3.0),
         )
-        self.ready = False
+        self._probe_ttl_seconds = probe_ttl_seconds
+        self._probe_result: bool | None = None
+        self._probe_at = 0.0
+
+    def is_ready(self) -> bool:
+        """Lazily probe the index per process (cached briefly); never from env state.
+
+        The entrypoint process that ran ``rebuild_read_indexes`` is not the
+        Gunicorn worker answering requests, so readiness is probed on first use.
+        """
+        now = time.monotonic()
+        if (
+            self._probe_result is not None
+            and now - self._probe_at < self._probe_ttl_seconds
+        ):
+            return self._probe_result
+        try:
+            response = self._client.get(f"/indexes/{INDEX}")
+            self._probe_result = response.status_code == 200
+        except Exception:
+            logger.warning("meilisearch readiness probe failed", exc_info=True)
+            self._probe_result = False
+        self._probe_at = now
+        return self._probe_result
 
     def search(self, query: str, limit: int) -> list[Any] | None:
         """Return unsaved CanonicalProduct hits, or None when the index is unavailable."""
@@ -92,7 +120,8 @@ class MeiliProductIndex:
             last_task = response.json().get("taskUid")
         if last_task is not None:
             self._wait_task(last_task)
-        self.ready = True
+        self._probe_result = True
+        self._probe_at = time.monotonic()
         return len(products)
 
     def _wait_task(self, task_uid: int | None, timeout_seconds: float = 60.0) -> None:

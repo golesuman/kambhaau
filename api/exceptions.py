@@ -12,6 +12,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
+from django.core.exceptions import RequestDataTooBig
+from django.db import IntegrityError
 from django.http import JsonResponse
 from rest_framework import exceptions as drf_exceptions
 from rest_framework import status
@@ -73,9 +75,10 @@ def _flatten_details(detail: Any, prefix: str = "") -> Iterator[dict[str, str]]:
             field = f"{prefix}.{key}" if prefix else str(key)
             yield from _flatten_details(value, field)
     elif isinstance(detail, (list, tuple)):
-        for item in detail:
+        for index, item in enumerate(detail):
             if isinstance(item, (dict, list, tuple)):
-                yield from _flatten_details(item, prefix)
+                child_prefix = f"{prefix}.{index}" if prefix else str(index)
+                yield from _flatten_details(item, child_prefix)
             else:
                 yield {"field": prefix or "non_field_errors", "reason": str(item)}
     else:
@@ -83,6 +86,13 @@ def _flatten_details(detail: Any, prefix: str = "") -> Iterator[dict[str, str]]:
 
 
 def error_envelope_handler(exc: Exception, context: dict) -> Response | None:
+    if isinstance(exc, IntegrityError):
+        # Foreign-key/unique violations that slipped past view pre-validation.
+        # Generic message on purpose: never leak SQL or constraint names.
+        return Response(
+            error_envelope(422, "Request references an invalid or conflicting record"),
+            status=422,
+        )
     if isinstance(exc, drf_exceptions.ValidationError):
         return Response(
             error_envelope(
@@ -113,6 +123,13 @@ def error_envelope_handler(exc: Exception, context: dict) -> Response | None:
     else:
         message = str(data)
     return Response(error_envelope(status_code, message), status=status_code)
+
+
+def bad_request_view(request: Any, exception: Exception | None = None) -> JsonResponse:
+    """Django 400 handler; oversized request bodies map to the 413 envelope."""
+    if isinstance(exception, RequestDataTooBig):
+        return JsonResponse(error_envelope(413, "Request body too large"), status=413)
+    return JsonResponse(error_envelope(400, "Bad Request"), status=400)
 
 
 def not_found_view(request: Any, exception: Exception | None = None) -> JsonResponse:

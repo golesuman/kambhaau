@@ -31,21 +31,28 @@ REPO_URL="${REPO_URL:-}"
 echo "==> Installing base packages (docker, compose plugin, git, openssl, ufw)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
-apt-get install -y ca-certificates curl git openssl ufw
+apt-get install -y ca-certificates git openssl openssh-client ufw
 
 if ! command -v docker >/dev/null 2>&1; then
-  # distro package keeps the bootstrap dependency-free; if it is unavailable,
-  # fall back to Docker's convenience script.
+  # Distro packages only: never pipe a remote script into a shell. If docker.io
+  # is unavailable, add Docker's apt repository manually
+  # (https://docs.docker.com/engine/install/) and re-run this script.
   if ! apt-get install -y docker.io; then
-    echo "docker.io unavailable; falling back to https://get.docker.com"
-    curl -fsSL https://get.docker.com | sh
+    echo "ERROR: could not install docker.io from the distro repositories." >&2
+    echo "       Add Docker's apt repository (or install Docker CE) manually, then re-run." >&2
+    exit 1
   fi
 fi
 if ! docker compose version >/dev/null 2>&1; then
   apt-get install -y docker-compose-v2 2>/dev/null \
     || apt-get install -y docker-compose-plugin 2>/dev/null \
     || apt-get install -y docker-compose 2>/dev/null \
-    || echo "WARNING: no compose plugin could be installed automatically; install docker-compose-plugin manually" >&2
+    || true
+fi
+if ! docker compose version >/dev/null 2>&1 && ! command -v docker-compose >/dev/null 2>&1; then
+  echo "ERROR: no Docker Compose plugin could be installed (tried docker-compose-v2, docker-compose-plugin, docker-compose)." >&2
+  echo "       Install Docker Compose manually and re-run this script." >&2
+  exit 1
 fi
 if command -v systemctl >/dev/null 2>&1; then
   systemctl enable --now docker >/dev/null 2>&1 || true
@@ -141,6 +148,8 @@ if [ -f "$ENV_FILE" ]; then
 elif [ -f "$EXAMPLE_FILE" ]; then
   echo "==> Creating ${ENV_FILE} from .env.production.example with random secrets"
   cp "$EXAMPLE_FILE" "$ENV_FILE"
+  # Lock the file down immediately, before any secret is written into it.
+  chmod 600 "$ENV_FILE"
   POSTGRES_PW="$(openssl rand -hex 24)"
   DJANGO_KEY="$(openssl rand -hex 32)"
   ADMIN_TOKEN_VALUE="$(openssl rand -hex 24)"

@@ -272,10 +272,13 @@ class IngestionJob(models.Model):
     status = models.CharField(
         max_length=20, choices=JOB_STATUS_CHOICES, default="pending"
     )
+    # Redacted extractor output (list of item dicts). Raw upload bytes are never persisted.
     raw_extracted_json = models.JSONField(null=True, blank=True)
     error_message = models.TextField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     completed_at = models.DateTimeField(null=True, blank=True)
+    # Set exactly once when confirmation commits prices; idempotency marker for replays.
+    committed_at = models.DateTimeField(null=True, blank=True)
 
     objects = IngestionJobQuerySet.as_manager()
 

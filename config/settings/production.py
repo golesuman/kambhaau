@@ -1,7 +1,8 @@
 """Production settings: fail fast on missing or unsafe configuration.
 
-No dev fallbacks exist here. ``DJANGO_SECRET_KEY`` and ``DJANGO_ALLOWED_HOSTS``
-must be supplied explicitly, and the insecure-dev escape hatch is always off.
+No dev fallbacks exist here. ``DJANGO_SECRET_KEY``, ``ADMIN_TOKEN`` and
+``DJANGO_ALLOWED_HOSTS`` must be supplied explicitly, demo/placeholder values
+are rejected, and the insecure-dev escape hatch is always off.
 """
 
 from __future__ import annotations
@@ -9,13 +10,45 @@ from __future__ import annotations
 from .base import *  # noqa: F401,F403
 from .base import env_bool, env_csv, env_int
 
+# Case-insensitive markers of demo/example values; CI dummy secrets and real
+# generated secrets (openssl rand -hex) do not contain any of these.
+_PLACEHOLDER_MARKERS = (
+    "change-me",
+    "changeme",
+    "dev-only",
+    "example",
+    "placeholder",
+    "insecure",
+    "todo",
+)
+
+
+def _looks_like_placeholder(value: str) -> bool:
+    lowered = value.casefold()
+    return any(marker in lowered for marker in _PLACEHOLDER_MARKERS)
+
+
 DEBUG = False
 ALLOW_INSECURE_DEV = False
 
-if not SECRET_KEY or len(SECRET_KEY) < 32 or SECRET_KEY.startswith("CHANGE-ME"):
+if (
+    not SECRET_KEY
+    or len(SECRET_KEY) < 32
+    or _looks_like_placeholder(SECRET_KEY)
+):
     raise RuntimeError(
-        "DJANGO_SECRET_KEY must be set to a real value of at least 32 characters "
-        "(e.g. `openssl rand -hex 32`); placeholders are rejected"
+        "DJANGO_SECRET_KEY must be a real value of at least 32 characters "
+        "(e.g. `openssl rand -hex 32`); demo/placeholder values are rejected"
+    )
+
+if (
+    not ADMIN_TOKEN
+    or len(ADMIN_TOKEN) < 16
+    or _looks_like_placeholder(ADMIN_TOKEN)
+):
+    raise RuntimeError(
+        "ADMIN_TOKEN must be a real value of at least 16 characters "
+        "(e.g. `openssl rand -hex 24`); demo/placeholder values are rejected"
     )
 
 ALLOWED_HOSTS = list(env_csv("DJANGO_ALLOWED_HOSTS", ""))

@@ -1,18 +1,17 @@
-"""Ingestion upload, redaction, inline processing and 1-tap confirmation."""
+"""Database-backed ingestion jobs: extraction, redaction, confirm-once semantics."""
 
 from __future__ import annotations
 
 import json
-import os
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.utils import timezone
 
-from api import views as api_views
 from catalog.managers import UserQuerySet
-from catalog.models import PriceHistory, ShopPrice, User
+from catalog.models import IngestionJob, PriceHistory, ShopPrice, User
 from services.ingest import ConfirmResolution, confirm_job
-from services.job_store import JobStatus, get_job
+from services.job_store import DEMO_USER_PHONE, JobStatus, get_job, items_from_job
 from tests.conftest import make_product, make_shop, make_user
 
 pytestmark = pytest.mark.django_db
@@ -26,6 +25,7 @@ def transcript(
     *,
     normalized: str = "Jeera Masino Rice 1 kg",
     raw_name: str = "call 9841234567 चामल",
+    brand: str | None = None,
 ) -> bytes:
     return json.dumps(
         [
@@ -33,7 +33,7 @@ def transcript(
                 "raw_name": raw_name,
                 "normalized_name": normalized,
                 "qty": 2,
-                "brand": None,
+                "brand": brand,
                 "unit_value": RICE_UNIT_VALUE,
                 "unit_type": "kg",
                 "price_npr": price_npr,
@@ -94,21 +94,23 @@ def _confirm_url(job_id: str) -> str:
     return f"/api/v1/ingest/jobs/{job_id}/confirm"
 
 
-def test_voice_job_extracts_redacts_and_confirms(client, monkeypatch) -> None:
-    created_paths: list[str] = []
-    real_write = api_views._write_temp_file
-
-    def spy(payload: bytes) -> str:
-        path = real_write(payload)
-        created_paths.append(path)
-        return path
-
-    monkeypatch.setattr(api_views, "_write_temp_file", spy)
-
+def test_voice_job_persists_redacts_and_confirms(client) -> None:
     rice = make_product("Jeera Masino Rice", aliases=[])
     job_id, shop_id = create_job(client, transcript())
 
-    assert created_paths and not os.path.exists(created_paths[0])  # raw upload purged
+    # Persisted in the database, readable by an independent manager query.
+    row = IngestionJob.objects.get(pk=job_id)
+    assert row.status == JobStatus.needs_review.value
+    assert row.input_type == "voice"
+    assert row.committed_at is None
+    assert row.completed_at is None
+    assert str(row.shop_id) == shop_id
+    assert row.user.phone_number == DEMO_USER_PHONE
+    persisted = row.raw_extracted_json
+    assert isinstance(persisted, list) and len(persisted) == 1
+    assert "[PHONE_REDACTED]" in persisted[0]["raw_name"]
+    assert "9841234567" not in json.dumps(persisted, ensure_ascii=False)
+    assert persisted[0]["suggested_product_id"] is None
 
     job_response = client.get(f"/api/v1/ingest/jobs/{job_id}")
     assert job_response.status_code == 200
@@ -125,7 +127,6 @@ def test_voice_job_extracts_redacts_and_confirms(client, monkeypatch) -> None:
     assert item["needs_review"] is True
     assert item["confidence"] == pytest.approx(item["similarity"])
     assert item["confidence"] != 0.99  # client-supplied confidence ignored
-    assert get_job(job_id).temp_path is None
 
     confirm = client.post(
         _confirm_url(job_id),
@@ -143,37 +144,90 @@ def test_voice_job_extracts_redacts_and_confirms(client, monkeypatch) -> None:
     assert saved.product_id == rice.id
     assert float(saved.price_npr) == RICE_PRICE_NPR
     assert saved.source_type == "merchant_voice"
-    assert saved.submitted_by is None  # placeholder demo user is not a real FK
+    assert saved.submitted_by is None  # internal demo submitter maps to NULL
     history = PriceHistory.objects.get()
     assert history.product_id == rice.id
     assert float(history.price_npr) == RICE_PRICE_NPR
     assert history.source_type == "merchant_voice"
-    # Demo placeholder user never gets a trust bump (no users row exists).
-    assert User.objects.count() == 0
+
+    row.refresh_from_db()
+    assert row.status == JobStatus.completed.value
+    assert row.committed_at is not None
+    assert row.completed_at is not None
+    # Demo submitter never gets a trust bump; its placeholder row stays at 10.
+    demo_user = User.objects.get(phone_number=DEMO_USER_PHONE)
+    assert demo_user.trust_score == 10
+    assert str(row.user_id) == str(demo_user.id)
 
 
-def test_auto_match_marks_job_completed_and_confirm_is_idempotent(client) -> None:
+def test_job_persists_and_is_confirmable_from_a_fresh_manager_query(client) -> None:
+    """Simulates a second Gunicorn worker: no in-memory state is involved."""
+    rice = make_product("Jeera Masino Rice", aliases=[])
+    job_id, _ = create_job(client, transcript())
+
+    fresh = IngestionJob.objects.filter(pk=job_id).first()
+    assert fresh is not None
+    assert [item.raw_name for item in items_from_job(fresh)] == [
+        "call [PHONE_REDACTED] चामल"
+    ]
+
+    # A fresh confirm call only knows the job id; it loads the job from the DB.
+    committed = confirm_job(job_id, [ConfirmResolution(0, str(rice.id))])
+    assert committed.status == JobStatus.completed.value
+    assert committed.committed_at is not None
+    assert ShopPrice.objects.count() == 1
+    assert PriceHistory.objects.count() == 1
+
+
+def test_auto_matched_job_still_needs_confirm_and_commits_once(client) -> None:
     rice = make_product(
         "Rice", name_ne=None, aliases=[], unit_value="1.000", unit_type="kg"
     )
+    other = make_product("Oil", name_ne=None, aliases=[])
     job_id, _ = create_job(
         client, transcript(normalized="Rice 1.0 kg", raw_name="Rice")
     )
 
     job = get_job(job_id)
-    assert job.status == JobStatus.completed
-    item = job.items[0]
-    assert item.suggested_product_id == str(rice.id)
-    assert item.needs_review is False
-    assert item.similarity == 1.0
-    assert item.confidence == 1.0
+    assert job.status == JobStatus.needs_review.value
+    assert job.committed_at is None
+    stored = items_from_job(job)[0]
+    assert stored.suggested_product_id == str(rice.id)
+    assert stored.needs_review is False
+    assert stored.similarity == 1.0
+    assert stored.confidence == 1.0
+    assert ShopPrice.objects.count() == 0  # extraction never writes prices
 
-    # Preserved upstream semantics: a job needing no review is already
-    # "completed", so confirmation is an idempotent no-op (no prices written).
-    replay = client.post(_confirm_url(job_id), {"resolutions": []}, format="json")
+    # Pre-resolved items commit with an empty resolutions list.
+    confirm = client.post(_confirm_url(job_id), {"resolutions": []}, format="json")
+    assert confirm.status_code == 200
+    body = confirm.json()
+    assert body["status"] == "completed"
+    assert body["items"][0]["needs_review"] is False
+    assert body["items"][0]["suggested_product_id"] == str(rice.id)
+    saved = ShopPrice.objects.get()
+    assert saved.product_id == rice.id
+    assert float(saved.price_npr) == RICE_PRICE_NPR
+    assert PriceHistory.objects.count() == 1
+    job.refresh_from_db()
+    committed_at = job.committed_at
+    assert committed_at is not None
+    assert job.completed_at is not None
+
+    # Replay (even with a different resolution) returns the job unchanged.
+    replay = client.post(
+        _confirm_url(job_id),
+        {"resolutions": [{"item_index": 0, "canonical_product_id": str(other.id)}]},
+        format="json",
+    )
     assert replay.status_code == 200
     assert replay.json()["status"] == "completed"
-    assert ShopPrice.objects.count() == 0
+    assert replay.json()["items"][0]["suggested_product_id"] == str(rice.id)
+    assert ShopPrice.objects.count() == 1
+    assert PriceHistory.objects.count() == 1
+    assert ShopPrice.objects.get().product_id == rice.id
+    job.refresh_from_db()
+    assert job.committed_at == committed_at
 
 
 def test_empty_or_broken_extraction_fails_without_committable_items(client) -> None:
@@ -189,12 +243,19 @@ def test_empty_or_broken_extraction_fails_without_committable_items(client) -> N
     for payload in bad_payloads:
         job_id, _ = create_job(client, payload)
         job = get_job(job_id)
-        assert job.status == JobStatus.failed, payload
+        assert job.status == JobStatus.failed.value, payload
         assert job.error_message
-        assert job.items == []
+        assert job.raw_extracted_json == []
         confirm = client.post(_confirm_url(job_id), {"resolutions": []}, format="json")
         assert confirm.status_code == 422
     assert ShopPrice.objects.count() == 0
+
+
+def test_brand_is_redacted_in_persisted_items(client) -> None:
+    payload = transcript(raw_name="Surya Rice", brand="Surya 9841234567")
+    job_id, _ = create_job(client, payload)
+    job = get_job(job_id)
+    assert job.raw_extracted_json[0]["brand"] == "Surya [PHONE_REDACTED]"
 
 
 def test_upload_types_are_strict_outside_dev_mode(client, settings) -> None:
@@ -207,11 +268,11 @@ def test_upload_types_are_strict_outside_dev_mode(client, settings) -> None:
         client, b"not-json", content_type="audio/webm", name="note.webm"
     )
     assert audio_upload.status_code == 202  # allowed MIME; extraction then fails
-    assert get_job(audio_upload.json()["job_id"]).status == JobStatus.failed
+    assert get_job(audio_upload.json()["job_id"]).status == JobStatus.failed.value
 
     image_upload = upload_image(client, b"not-json", content_type="image/jpeg")
     assert image_upload.status_code == 202
-    assert get_job(image_upload.json()["job_id"]).status == JobStatus.failed
+    assert get_job(image_upload.json()["job_id"]).status == JobStatus.failed.value
 
     pdf_upload = upload_image(client, b"x", content_type="application/pdf", name="doc.pdf")
     assert pdf_upload.status_code == 415
@@ -229,6 +290,23 @@ def test_upload_size_limit_returns_413(client, settings) -> None:
     assert ShopPrice.objects.count() == 0
 
 
+def test_unknown_shop_id_is_rejected_with_422(client) -> None:
+    from catalog.ids import new_uuid
+
+    missing_shop = str(new_uuid())
+    response = upload_voice(client, transcript(), shop_id=missing_shop)
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "validation_failed"
+    assert {"field": "shop_id", "reason": "shop not found"} in error["details"]
+
+    image_response = upload_image(
+        client, b"x", content_type="image/jpeg", shop_id=missing_shop
+    )
+    assert image_response.status_code == 422
+    assert image_response.json()["error"]["details"][0]["field"] == "shop_id"
+
+
 def test_confirm_rejects_wrong_state_and_out_of_range_index(client) -> None:
     rice = make_product("Jeera Masino Rice", aliases=[])
     shop = make_shop("Ingest Shop")
@@ -236,16 +314,19 @@ def test_confirm_rejects_wrong_state_and_out_of_range_index(client) -> None:
     valid = {"resolutions": [{"item_index": 0, "canonical_product_id": str(rice.id)}]}
 
     job = get_job(job_id)
-    job.status = JobStatus.pending
+    job.status = JobStatus.pending.value
+    job.save(update_fields=["status"])
     pending = client.post(_confirm_url(job_id), valid, format="json")
     assert pending.status_code == 422
     assert pending.json()["error"]["code"] == "validation_failed"
 
-    job.status = JobStatus.failed
+    job.status = JobStatus.failed.value
+    job.save(update_fields=["status"])
     failed = client.post(_confirm_url(job_id), valid, format="json")
     assert failed.status_code == 422
 
-    job.status = JobStatus.needs_review
+    job.status = JobStatus.needs_review.value
+    job.save(update_fields=["status"])
     out_of_range = client.post(
         _confirm_url(job_id),
         {"resolutions": [{"item_index": 1, "canonical_product_id": str(rice.id)}]},
@@ -267,11 +348,35 @@ def test_confirm_rejects_wrong_state_and_out_of_range_index(client) -> None:
     assert unresolved.status_code == 422
     assert ShopPrice.objects.count() == 0
 
-    job.items[0].price_npr = 0
+    job = get_job(job_id)
+    job.raw_extracted_json[0]["price_npr"] = 0
+    job.save(update_fields=["raw_extracted_json"])
     bad_price = client.post(_confirm_url(job_id), valid, format="json")
     assert bad_price.status_code == 422
     assert ShopPrice.objects.count() == 0
     assert PriceHistory.objects.count() == 0
+    job.refresh_from_db()
+    assert job.committed_at is None
+    assert job.status == JobStatus.needs_review.value
+
+
+def test_confirm_requires_shop_id(client) -> None:
+    rice = make_product("Jeera Masino Rice", aliases=[])
+    response = upload_voice(client, transcript())  # no shop_id submitted
+    assert response.status_code == 202
+    job_id = response.json()["job_id"]
+    assert get_job(job_id).shop_id is None
+
+    confirm = client.post(
+        _confirm_url(job_id),
+        {"resolutions": [{"item_index": 0, "canonical_product_id": str(rice.id)}]},
+        format="json",
+    )
+    assert confirm.status_code == 422
+    error = confirm.json()["error"]
+    assert error["code"] == "validation_failed"
+    assert "shop_id" in error["message"]
+    assert ShopPrice.objects.count() == 0
 
 
 def test_confirm_completed_job_is_a_noop_and_empty_job_never_bumps_trust(client) -> None:
@@ -280,7 +385,10 @@ def test_confirm_completed_job_is_a_noop_and_empty_job_never_bumps_trust(client)
     user = make_user("9800000011")
 
     completed_id, _ = create_job(client, transcript())
-    get_job(completed_id).status = JobStatus.completed
+    completed_job = get_job(completed_id)
+    completed_job.status = JobStatus.completed.value
+    completed_job.committed_at = timezone.now()
+    completed_job.save(update_fields=["status", "committed_at"])
     replay = client.post(
         _confirm_url(completed_id), {"resolutions": [resolution]}, format="json"
     )
@@ -290,9 +398,10 @@ def test_confirm_completed_job_is_a_noop_and_empty_job_never_bumps_trust(client)
 
     empty_id, _ = create_job(client, transcript())
     empty_job = get_job(empty_id)
-    empty_job.user_id = str(user.id)
-    empty_job.items = []
-    empty_job.status = JobStatus.needs_review
+    empty_job.user_id = user.id
+    empty_job.raw_extracted_json = []
+    empty_job.status = JobStatus.needs_review.value
+    empty_job.save(update_fields=["user", "raw_extracted_json", "status"])
     empty = client.post(_confirm_url(empty_id), {"resolutions": []}, format="json")
     assert empty.status_code == 422
     user.refresh_from_db()
@@ -306,9 +415,12 @@ def test_confirm_twice_keeps_one_set_of_prices(client) -> None:
     job_id, _ = create_job(client, transcript(), shop_id=str(shop.id))
     body = {"resolutions": [{"item_index": 0, "canonical_product_id": str(rice.id)}]}
     assert client.post(_confirm_url(job_id), body, format="json").status_code == 200
+    first = get_job(job_id)
     assert client.post(_confirm_url(job_id), body, format="json").status_code == 200
     assert ShopPrice.objects.count() == 1
     assert PriceHistory.objects.count() == 1
+    second = get_job(job_id)
+    assert second.committed_at == first.committed_at
 
 
 def test_confirm_by_real_user_sets_submitter_and_bumps_trust(client) -> None:
@@ -316,7 +428,9 @@ def test_confirm_by_real_user_sets_submitter_and_bumps_trust(client) -> None:
     shop = make_shop("Ingest Shop")
     user = make_user("9800000022", role="shopper", trust_score=10)
     job_id, _ = create_job(client, transcript(), shop_id=str(shop.id))
-    get_job(job_id).user_id = str(user.id)
+    job = get_job(job_id)
+    job.user_id = user.id
+    job.save(update_fields=["user"])
 
     confirm = client.post(
         _confirm_url(job_id),
@@ -337,7 +451,8 @@ def test_confirm_is_atomic_across_prices_history_and_trust(client, monkeypatch) 
     user = make_user("9800000033", role="shopper", trust_score=10)
     job_id, _ = create_job(client, transcript(), shop_id=str(shop.id))
     job = get_job(job_id)
-    job.user_id = str(user.id)
+    job.user_id = user.id
+    job.save(update_fields=["user"])
 
     def boom(self, user_id):
         raise RuntimeError("trust bump failed")
@@ -350,7 +465,9 @@ def test_confirm_is_atomic_across_prices_history_and_trust(client, monkeypatch) 
     assert PriceHistory.objects.count() == 0
     user.refresh_from_db()
     assert user.trust_score == 10
-    assert job.status == JobStatus.needs_review
+    job.refresh_from_db()
+    assert job.status == JobStatus.needs_review.value
+    assert job.committed_at is None
 
 
 @pytest.mark.parametrize(
@@ -381,6 +498,7 @@ def test_confirm_source_type_follows_input_type(
         format="json",
     )
     assert confirm.status_code == 200
+    assert confirm.json()["status"] == "completed"
     assert ShopPrice.objects.count() == 1
     assert ShopPrice.objects.get().source_type == expected_source
 

@@ -40,14 +40,18 @@ Environment variables and settings modules are documented in the README and
 | 404 | `not_found` | unknown route, unknown job |
 | 405 | `method_not_allowed` | wrong HTTP method |
 | 409 | `conflict` | reserved |
-| 413 | `payload_too_large` | upload exceeds `MAX_UPLOAD_BYTES` |
-| 415 | `unsupported_media_type` | upload MIME not allowed |
-| 422 | `validation_failed` | DRF validation error, malformed JSON, confirm state errors, lat/lng mismatch |
+| 413 | `payload_too_large` | upload exceeds `MAX_UPLOAD_BYTES`, or the request body exceeds Django's `DATA_UPLOAD_MAX_MEMORY_SIZE` |
+| 415 | `unsupported_media_type` | upload MIME not allowed, or unsupported request content type |
+| 422 | `validation_failed` | DRF validation error, malformed JSON, confirm state errors, lat/lng mismatch, unknown FK references (pre-validated with field details or a generic `IntegrityError` message) |
 | 503 | `service_unavailable` | `ADMIN_TOKEN` unset and `ALLOW_INSECURE_DEV=false` |
 
 Other statuses map to `http_error`. DRF raises 400 for validation; the exception
 handler maps DRF `ValidationError` and `ParseError` to **422** with field/reason
-details. Additional `error.details` entries are `{"field", "reason"}` strings.
+details. Additional `error.details` entries are `{"field", "reason"}` strings;
+list errors are indexed (`"0.shop_id"`). `handler400` maps Django's
+`RequestDataTooBig` to the 413 envelope; other 400s use `bad_request`.
+`IntegrityError` escaping view pre-validation maps to a generic 422
+(`Request references an invalid or conflicting record`) with no SQL details.
 
 CORS: origins from `CORS_ORIGINS`; methods `GET, POST, OPTIONS`; allowed headers
 `Content-Type, X-Admin-Token`; credentials disabled.
@@ -79,9 +83,11 @@ Query parameters:
   fetch overfetches `limit × 3`.
 - Backends: `SEARCH_BACKEND=postgres` (default) runs prefix `to_tsquery('simple', ...)`
   on `search_tsv` first, falling back to pg_trgm `%` (`pg_trgm.similarity_threshold=0.25`)
-  only on a miss; `SEARCH_BACKEND=meilisearch` queries the Meilisearch read index
-  when ready and falls back to Postgres on any error. On SQLite (tests/local) the
-  queryset filters the catalog in Python over normalized names/aliases.
+  only on a miss; `SEARCH_BACKEND=meilisearch` probes the index lazily per worker
+  process (`GET /indexes/canonical_products`, cached) and falls back to Postgres
+  on any error. On SQLite (tests/local) the queryset prefilters in Python with the
+  same `product_score >= 0.25` rule used for ranking (normalized names, brand and
+  JSON aliases), so typo tolerance behaves like the trigram fallback.
 - `min_nearby_price_npr`: lowest in-stock price among shops within the radius
   (`radius_km` or default) for the final page only; `null` without coordinates.
 - Cache: in-process, `SEARCH_CACHE_TTL_SECONDS` (default 15, `0` disables), max
@@ -114,8 +120,8 @@ Request:
 }
 ```
 
-Rules: `user_lat` −90..90, `user_lng` −180..180, `radius_km > 0` (default 3.0),
-`qty > 0`, at least one item, all numbers finite.
+Rules: `user_lat` −90..90, `user_lng` −180..180, `0 < radius_km <= 10` (default
+3.0), `qty > 0`, 1–100 items, all numbers finite. `product_id` must be a UUID.
 
 Response:
 
@@ -147,7 +153,9 @@ Response:
   shops (each may be partial) that jointly covers all items, each item assigned
   to the cheaper stop (tie → first shop). At most 2 stops; `null` when no pair
   covers the basket. `savings_npr = best complete single total − split total`
-  (rounded), or `0.0` when no complete single-mart option exists.
+  (rounded), or `0.0` when no complete single-mart option exists. Candidate
+  pairs are sorted by item subtotal and routing is skipped once a candidate's
+  subtotal cannot beat the best split total so far (travel is never negative).
 - Travel model (locked constants, NPR): `walking` Rs 0/km with candidate radius
   capped at **1.5 km**; `motorbike` Rs 4.5/km; `public_transport` **Rs 20 flat**
   round trip; `car` Rs 18/km. Rates multiply the round-trip route distance.
@@ -193,37 +201,48 @@ appends a `price_history` row. Both happen in one primary transaction.
   `receipt_photo` (default) | `shelf_photo` | `shopping_list_photo`, optional
   `shop_id`; MIME must be in `ALLOWED_IMAGE_TYPES`.
 - Both → `202 {"job_id": string, "status": "pending"}`. Upload checks order:
-  form validation (422) → file presence (422) → MIME (415) → size (413). When
-  `ALLOW_INSECURE_DEV=true`, `application/json` and `application/octet-stream`
-  uploads are accepted in addition to the allowlists.
-- Processing is inline before the 202 response (the in-process job store is not
-  shared with an external worker). The extractor accepts a JSON array of items
-  (or `{"items": [...]}`), validates each strictly (`raw_name`, optional
-  `normalized_name`/`brand`/`unit_value`/`unit_type`, `qty > 0` default 1,
-  `price_npr > 0` required), ignores client-supplied confidence, redacts
-  phone/PAN/card/email-like tokens, resolves against the catalog using SHA-256
-  hashed embeddings (cosine ≥ 0.88 auto-matches → `confidence = 1.0`), and
-  always purges the raw upload temp file. Any extraction/validation failure
-  yields `status="failed"`, an `error_message`, and no items.
+  form validation (422) → shop existence (422 when `shop_id` is unknown) → file
+  presence (422) → MIME (415) → size (413). When `ALLOW_INSECURE_DEV=true`,
+  `application/json` and `application/octet-stream` uploads are accepted in
+  addition to the allowlists.
+- Jobs are persisted in the `ingestion_jobs` table (multi-worker safe): any
+  Gunicorn worker can read or confirm a job created by another. Jobs reference
+  an internal demo submitter user (phone `0000000000`, role `shopper`), created
+  lazily because `user_id` is NOT NULL. Processing still runs inline before the
+  202 response; there is no background worker.
+- The extractor accepts a JSON array of items (or `{"items": [...]}`), validates
+  each strictly (`raw_name`, optional `normalized_name`/`brand`/`unit_value`/
+  `unit_type`, `qty > 0` default 1, `price_npr > 0` required), ignores
+  client-supplied confidence, redacts phone/PAN/card/email-like tokens in
+  `raw_name`, `normalized_name` and `brand`, and resolves against the catalog
+  using SHA-256 hashed embeddings (cosine ≥ 0.88 auto-matches → `confidence = 1.0`).
+  Raw upload bytes stay in request memory only: they are never written to disk
+  or the database; only the redacted item dicts are stored in
+  `raw_extracted_json`. Any extraction/validation failure yields
+  `status="failed"`, an `error_message`, and an empty item list.
+- Every successful extraction ends in `status="needs_review"` — even when all
+  items auto-matched (pre-resolved items have `needs_review=false` and a
+  `suggested_product_id`, but prices are not written until confirmation).
 - `GET /api/v1/ingest/jobs/{job_id}` → `{"job_id", "status", "input_type",
   "items": [{"raw_name", "normalized_name", "brand", "unit_value", "unit_type",
   "qty", "price_npr", "suggested_product_id", "similarity", "confidence",
-  "needs_review"}], "error_message"}`; unknown job → 404.
+  "needs_review"}], "error_message"}`; unknown/malformed job id → 404.
 - `POST /api/v1/ingest/jobs/{job_id}/confirm` — admin gate; body
   `{"resolutions": [{"item_index": int ≥ 0, "canonical_product_id": "uuid"}]}`.
-  - Job must be `needs_review` (else 422); unknown job → 404.
-  - Every item must end resolved (resolution applied or previously suggested);
-    `item_index` out of range → 422; non-positive `price_npr` → 422.
+  - **Idempotent replay**: if `committed_at` is already set the job is returned
+    unchanged with zero writes (resolutions in the replay request are ignored).
+  - Otherwise the job must be `needs_review` (else 422); unknown job → 404.
+  - The job must have a `shop_id` (else 422). Every item must end resolved
+    (resolution applied or previously suggested); `item_index` out of range →
+    422; non-positive `price_npr` → 422.
   - One primary transaction: upsert prices + append history + increment submitter
-    `trust_score` (only when the job's user is not the demo placeholder
-    `00000000-0000-7000-8000-000000000000`; the placeholder user has no row and
-    is stored as `submitted_by=NULL`).
+    `trust_score`, and mark the job `status="completed"`, `committed_at=now`,
+    `completed_at=now` (with the resolved items persisted). The internal demo
+    submitter (phone `0000000000`) is stored as `submitted_by=NULL` and gets no
+    trust bump; any other user id is stored as `submitted_by` and bumped.
   - `source_type` by input type: `voice` → `merchant_voice`, `receipt_photo` →
     `crowd_receipt`, `shelf_photo` → `merchant_ocr`, `shopping_list_photo` →
     `crowd_manual`.
-  - A `completed` job is an **idempotent no-op** (200, returns the job, no
-    writes). This includes jobs that auto-matched during extraction; upstream
-    behaviour is preserved: no prices are written for an already-completed job.
 
 ## Admin gate (`RequireAdmin`)
 
@@ -235,7 +254,11 @@ Reads `settings.ADMIN_TOKEN` and `X-Admin-Token` on every request:
 3. `ADMIN_TOKEN` set → header must match with constant-time comparison
    (`secrets.compare_digest` on UTF-8 bytes) else **403 `forbidden`**.
 
-`config.settings.production` forces `ALLOW_INSECURE_DEV=False` regardless of env.
+`config.settings.production` forces `ALLOW_INSECURE_DEV=False` regardless of env
+and requires `ADMIN_TOKEN` to be present, at least 16 characters, and free of
+placeholder markers (`change-me`, `dev-only`, `example`, `insecure`, `todo`, …).
+`config.settings.local` defaults `ALLOW_INSECURE_DEV` to `False`; dev bypass is
+explicit opt-in only (and still requires `ADMIN_TOKEN` to be unset).
 
 ## Identifier contract (UUIDv7)
 
@@ -254,12 +277,17 @@ Six tables with the original names and constraints: `users`, `shops`,
   indexes (`idx_shops_active` partial, `idx_canonical_products_name_en`,
   `idx_shop_prices_product` partial, `idx_shop_prices_shop`,
   `idx_shop_prices_verified_at`, `idx_price_history_lookup`,
-  `idx_ingestion_jobs_user`).
+  `idx_ingestion_jobs_user`). `ingestion_jobs.committed_at` (nullable) is the
+  confirm-once idempotency marker; `raw_extracted_json` stores the redacted
+  extracted item dicts.
 - `catalog/migrations/0002_postgres_objects.py` — **PostgreSQL-only** raw SQL,
   vendor-guarded so SQLite migrations are a clean no-op:
   - extensions `postgis`, `pg_trgm`, `vector`, `uuid-ossp`, `pg_uuidv7`
     (`IF NOT EXISTS`) and `uuid_generate_v7()` defaults on all six PKs;
-  - `kambhaau_alias_text(jsonb)` IMMUTABLE helper (aliases are JSONB in this port);
+  - `kambhaau_alias_text(jsonb)` IMMUTABLE helper (aliases are JSONB in this
+    port). Non-array JSONB (scalar/null) returns `''` via a `CASE
+    jsonb_typeof(...) = 'array'` guard so the generated column/index stay safe.
+    The same definition is included in `ops/postgres/init/001-extensions.sql`;
   - `shops.location GEOGRAPHY(Point,4326)` backfilled from `(lng, lat)`, kept in
     sync by the `trg_shops_location` BEFORE INSERT/UPDATE trigger, NOT NULL,
     GIST index `idx_shops_location`;
@@ -286,10 +314,13 @@ SQLite) instead of `TEXT[]`.
   `config.settings.production`, which installs `PrimaryReplicaRouter`.
 - `db_for_write` → `default` always; `allow_migrate` → `default` only.
 - `db_for_read` → `replica` for `CanonicalProduct`, `Shop`, `ShopPrice`,
-  `PriceHistory`; respects an `instance` hint (uses that instance's DB) and a
-  `using` hint; other models (e.g. `User`, `IngestionJob`, contenttypes) read
-  from `default`.
+  `PriceHistory`; an explicit `using` hint beats an `instance` hint (which uses
+  that instance's DB); other models (e.g. `User`, `IngestionJob`,
+  contenttypes) read from `default`.
 - Discovery reads that fail with `OperationalError`/`InterfaceError` retry once
-  on `default` and log a warning (other exceptions propagate). Writes always
-  resolve through `router.db_for_write` and never touch the replica.
+  on `default` and log a warning (other exceptions propagate; an error already
+  on `default` is never self-retried). Writes always resolve through
+  `router.db_for_write` and never touch the replica, even if a caller chained
+  `.using("replica")` on a write helper; callers can force a primary read with
+  `.using("default")`.
 - Replication is asynchronous: search/basket reads may lag just-written prices.

@@ -4,7 +4,7 @@
 
 | Path | Responsibility |
 | --- | --- |
-| `config/settings/{base,local,test,production}.py` | settings package; env-driven runtime knobs and locked constants |
+| `config/settings/{base,local,test,production}.py` | settings package; env-driven runtime knobs, fail-closed secrets/admin token validation (locked domain constants live in `services/optimizer.py` and `services/matcher.py`) |
 | `config/routers.py` | `PrimaryReplicaRouter` — production only, installed when a `replica` alias exists |
 | `config/urls.py` | `/health` + `/api/v1/` include; JSON `handler404`/`handler500` |
 | `catalog/models.py` | six ORM models mirroring the DDL; managers attached via `objects = ...QuerySet.as_manager()` |
@@ -13,7 +13,7 @@
 | `catalog/migrations/0002_postgres_objects.py` | vendor-guarded raw SQL: extensions, PostGIS/VECTOR columns, generated `search_tsv`, GIN/HNSW/GIST/covering indexes |
 | `catalog/seed_data.py`, `catalog/pilot_seed.json` | deterministic 150-product / 10-shop dataset, stable UUIDv7 cache |
 | `catalog/management/commands/seed_staples.py` | idempotent seed command with `--dry-run` |
-| `catalog/management/commands/rebuild_read_indexes.py` | rebuilds Redis GEO (when `GEO_BACKEND=redis`) and Meilisearch (when `SEARCH_BACKEND=meilisearch`); run once by the container entrypoint |
+| `catalog/management/commands/rebuild_read_indexes.py` | rebuilds Redis GEO (when `GEO_BACKEND=redis`) and Meilisearch (when `SEARCH_BACKEND=meilisearch`) reading explicitly from the primary; run once by the container entrypoint |
 | `services/optimizer.py` | pure landed-cost math, freshness, complete/partial ranking, best 2-stop split; routing injected |
 | `services/search_service.py` | pure `normalize`, `similarity`, `product_score`, `rank_products`; `SearchResponse`/`SearchResult` output shapes |
 | `services/search_cache.py` | thread-safe bounded (512, FIFO) in-process search cache, TTL from settings |
@@ -21,9 +21,9 @@
 | `services/privacy.py` | phone/PAN/email/card redaction + `purge_upload` |
 | `services/osrm_client.py` | sync OSRM client with timeout + haversine × 2 × 1.35 fallback |
 | `services/geo.py` | sync Redis GEO read-index client (`GEOADD`/`GEOSEARCH`/hash meta), fake-client friendly |
-| `services/meili.py` | sync Meilisearch client + index settings/rebuild |
-| `services/job_store.py` | in-process ingestion job records/store + `DEMO_USER_ID` |
-| `services/ingest.py` | deterministic extraction, redaction, matching, inline `process_job`, `confirm_job` |
+| `services/meili.py` | sync Meilisearch client + index settings/rebuild; lazy per-process readiness probe (`GET /indexes/{index}`, cached) |
+| `services/job_store.py` | DB-backed job store over `IngestionJob`: `create_job`/`get_job`, internal demo submitter (`phone 0000000000`), redacted item JSON helpers |
+| `services/ingest.py` | deterministic extraction, redaction, matching, inline `process_job(job_id, payload)`, confirm-once `confirm_job` |
 | `api/serializers.py` | DRF request validators (Pydantic-equivalent rules) + response serializers |
 | `api/permissions.py` | `RequireAdmin` fail-closed admin gate |
 | `api/exceptions.py` | error envelope handler, 422 mapping, 404/500 handlers |
@@ -46,38 +46,52 @@ Python materialisation they require.
 | `CanonicalProduct` | `CanonicalProductQuerySet` | `by_ids(ids)` | `search_candidates(q, limit)`, `search_ranked(q, limit)` |
 | `ShopPrice` | `ShopPriceQuerySet` | `available()`, `for_shops(ids)`, `for_products(ids)`, `for_basket(...)` | `lowest_per_product()`, `bulk_upsert_with_history(entries)` |
 | `PriceHistory` | `PriceHistoryQuerySet` | `for_shop_product(shop_id, product_id)` | — |
-| `IngestionJob` | `IngestionJobQuerySet` | `for_user(user_id)` | — |
+| `IngestionJob` | `IngestionJobQuerySet` | `for_user(user_id)`, `by_id(job_id)` | — |
 
 Shared helpers on `KambhaauQuerySet`:
 
 - `execute_or_fallback()` — evaluates on the router-chosen DB; on
   `OperationalError`/`InterfaceError` logs a warning and retries once with
-  `.using("default")`. Other exceptions propagate.
-- `_write_db()` — `self._db or router.db_for_write(model)`, so write helpers
-  (`bulk_upsert_with_history`, `bump_trust`, `register`) can never resolve to a
-  replica even when a read router is active.
+  `.using("default")`. Other exceptions propagate. When the alias is already
+  `default` there is no fallback: the error propagates (no self-retry).
+- `_write_db()` — resolves `router.db_for_write(model)` explicitly (falling back
+  to `default`), so write helpers (`bulk_upsert_with_history`, `bump_trust`,
+  `register`) can never resolve to a replica; a chained `.using("replica")` is
+  deliberately ignored for writes, and every inner write uses that alias.
 
 `ShopQuerySet.nearby` is terminal because distance ordering needs PostGIS on
 PostgreSQL (raw cursor on `self.db`, i.e. the replica when routed, with fallback)
 and haversine in Python on SQLite; it attaches `distance_km` to each returned
 `Shop` (unsaved instances for the raw/Redis paths, real instances for SQLite).
 `ShopQuerySet.register` creates on the primary and writes through to Redis GEO
-when `GEO_BACKEND=redis`. `rebuild_geo_index()` powers the read-index command.
+when `GEO_BACKEND=redis`. `rebuild_geo_index()` reads active shops from the
+primary (`using("default")`) and powers the read-index command.
 
 `CanonicalProductQuerySet.search_candidates` is the DB prefilter: Meilisearch
-when `SEARCH_BACKEND=meilisearch` and ready (errors fall through), otherwise on
-PostgreSQL a prefix `to_tsquery('simple', ...)` on the generated `search_tsv`
-with a pg_trgm `%` union only when prefix finds nothing, or on SQLite a scan of
-the ordered catalog matched on normalized names/brand/aliases. `search_ranked`
-overfetches `limit × 3` and applies the pure scoring helpers from
-`services/search_service.py` (0.25 floor, sort `(-score, name_en)`).
+when `SEARCH_BACKEND=meilisearch` and its lazy per-process probe reports the
+index ready (errors fall through), otherwise on PostgreSQL a prefix
+`to_tsquery('simple', ...)` on the generated `search_tsv` with a pg_trgm `%`
+union only when prefix finds nothing, or on SQLite a scan of the ordered catalog
+keeping products with `product_score(query, product) >= 0.25` (the same scoring
+rule used for ranking, so typo tolerance works without trigram indexes).
+`search_ranked` overfetches `limit × 3` and applies the pure scoring helpers
+from `services/search_service.py` (0.25 floor, sort `(-score, name_en)`).
 
 `ShopPriceQuerySet.bulk_upsert_with_history(entries)` accepts plain dicts
 (`shop_id`, `product_id`, `price_npr`, `source_type`, optional `submitted_by`,
 `confidence_score`), runs `update_or_create` per entry plus a `PriceHistory`
 `bulk_create` inside `transaction.atomic(using=<write db>)`, and returns price
-IDs. `confirm_job` wraps this plus `User.objects.bump_trust` in one transaction
-so prices, history, and trust move together.
+IDs. `confirm_job` wraps this plus `User.objects.bump_trust` plus the job's
+`committed_at`/`status` update in one transaction so prices, history, trust and
+the idempotency marker move together.
+
+Ingestion jobs are database rows (`IngestionJob`), not in-process state, so any
+Gunicorn worker can read/confirm a job created by another. Extraction still runs
+inline on the request's in-memory upload bytes: raw bytes are never persisted to
+disk or DB, and only redacted item dicts go into `raw_extracted_json`. Every
+non-failed extraction ends in `needs_review` (auto-matched items are pre-resolved
+but uncommitted); `confirm_job` returns early when `committed_at` is set and is
+otherwise the only place prices are written.
 
 Pure domain code stays outside managers: `services/optimizer.py` receives
 evaluated `Shop`/`CanonicalProduct`/`ShopPrice` instances (duck-typed attributes)
@@ -126,8 +140,13 @@ Patroni-style auto-failover are future work and out of scope.
 
 Fallback is deliberately narrow: `execute_or_fallback()` and the raw/Redis read
 paths catch only `OperationalError`/`InterfaceError` (logged at WARNING) and
-retry on the primary; programming errors propagate. SQLite tests exercise this
-with a stub queryset and with a router + unreachable replica path.
+retry on the primary; errors already on the primary alias, and programming
+errors, propagate. SQLite tests exercise this with stub querysets and with a
+router + unreachable replica path. Real-PostgreSQL integration tests
+(`tests/integration/`, opt-in via `POSTGRES_HOST`/`INTEGRATION_DB=1` plus
+`config.settings.integration`) cover the PostgreSQL-only SQL and, when
+`POSTGRES_REPLICA_HOST` is set, streaming replication, replica-routed reads and
+primary-only writes; they auto-skip in the default `pytest` run.
 
 ## Optimizations ported (with measured results from the original 20k-item benchmark)
 
@@ -138,7 +157,7 @@ The parent project benchmarked 20,000 products / 30 shops / 600,000 prices on an
 | --- | --- |
 | Search: `to_tsquery('simple', safe_tokens)` prefix lookup on generated `search_tsv`, pg_trgm `%` fallback only on miss; `pg_trgm.similarity_threshold=0.25` set at connection startup | ~161 ms seq scan → ~32 ms bitmap index scan for the trigram branch |
 | Added `idx_products_name_ne_trgm`, `idx_canonical_products_name_en`, `idx_products_aliases_trgm` | name_ne had no index; `ORDER BY name_en` uses index scan |
-| Connection pool `DB_POOL_SIZE=5`, `DB_MAX_OVERFLOW=5` per worker, `pool_pre_ping`/`CONN_MAX_AGE` health checks | max 31 connections, no pool timeouts under sweep, no leaked transactions |
+| Connection pool `DB_POOL_SIZE=5`, `DB_MAX_OVERFLOW=5` per worker; Django `CONN_HEALTH_CHECKS` / `CONN_MAX_AGE` health checks | max 31 connections, no pool timeouts under sweep, no leaked transactions |
 | Scoped `active_prices` by candidate shops/product ids + covering partial index `idx_shop_prices_shop_product` | 118 ms / 600k rows → ~22 ms / 20k rows |
 | Price lookup deferred until final search hits are known | search with coords no longer enriches dropped candidates |
 | Bounded 15 s in-process search cache (512 entries) | repeated query 61 RPS p95 2.17 s → 928 RPS p95 4.7 ms; unique coords 148 RPS p95 865 ms; mixed ramp 93 → 167 RPS |
@@ -156,7 +175,9 @@ Optional backends — why defaults stay on PostgreSQL:
 - **Meilisearch** (`SEARCH_BACKEND=meilisearch`, cache disabled): modest **13–17%**
   gain (no-coords 224 → 254 RPS p95 499 → 419 ms; with coords 134 → 150 RPS;
   mixed 171 → 200 RPS), 0 errors, but adds a stateful service to operate. Default
-  stays Postgres; Meili sync runs once per container start, never per worker.
+  stays Postgres; Meili sync runs once per container start, never per worker, and
+  each worker probes index readiness lazily (`GET /indexes/canonical_products`,
+  cached briefly) instead of trusting another process's state flag.
 - Remaining bottleneck in the original measurements was Postgres search CPU and
   the extra nearby/price queries per request, not the framework. Future options
   listed there (precomputed lowest-price table, numeric lat/lng bounding box,
@@ -170,13 +191,16 @@ Optional backends — why defaults stay on PostgreSQL:
 | `aliases TEXT[]`, `kambhaau_alias_text(TEXT[])` | `JSONField` (JSONB) aliases; `kambhaau_alias_text(jsonb)` | portability to SQLite tests; INDEX on `kambhaau_alias_text(aliases) gin_trgm_ops` preserved |
 | `shops.location GEOGRAPHY` only | `lat`/`lng` float columns + Postgres-only `location` synced by trigger | SQLite tests and seed/register portability; trigger keeps PostGIS query fast |
 | `search_tsv` computed column + `search_embedding vector(768)` modeled in SQLAlchemy | Portable Django fields in 0001; Postgres-only columns/indexes added by vendor-guarded 0002 | Django has no native tsvector/pgvector field; SQLite tests must migrate |
-| Async FastAPI + Pydantic + Celery placeholder | Sync DRF + serializers + inline jobs | single code path; in-process job store cannot be shared with a worker anyway |
+| Async FastAPI + Pydantic + Celery placeholder | Sync DRF + serializers; jobs persisted in `ingestion_jobs` and processed inline | database-backed jobs are visible to every worker without a separate queue |
+| In-memory job dict + temp upload file | `IngestionJob` rows + in-memory request bytes | jobs must survive across Gunicorn workers and restarts; raw bytes never touch disk/DB |
+| Auto-matched jobs completed immediately (no prices written) | extraction always leaves `needs_review`; `committed_at` marks the one-time confirm commit | fixes the upstream bug while keeping confirm replay idempotent |
 | Pydantic validation returns 422 | DRF validation returns 400 → handler remaps to 422; malformed JSON → 422 `validation_failed` | preserve the contract |
 | `require_admin` dependency reads settings per call | `RequireAdmin` permission reads `django.conf.settings` per call | same fail-closed semantics (503 unset/non-dev, 403 mismatch, dev bypass only when unset+dev) |
 | `shop_price` upsert left `in_stock` unchanged on conflict | preserved | parity with upstream upsert |
 | `min_nearby_price` lookup inside `search_service` | done in `SearchView` using `ShopPriceQuerySet.lowest_per_product()` on final page | keeps scoring pure and price shaping in querysets |
-| Auto-matched jobs become `completed` immediately | preserved; confirm is a no-op for completed jobs | upstream semantics; flagged as a follow-up bug (no prices written) |
 | Storage: `created_at TIMESTAMPTZ DEFAULT NOW()` | Django `auto_now_add` (and explicit defaults for `verified_at`/`recorded_at`) | ORM idiom |
+| Locked constants in settings module | `services/optimizer.py` (travel rates/cap) and `services/matcher.py` (threshold/dim) | single source next to the domain code; no duplicate settings copies |
+| In-process Meili `ready` flag set by the entrypoint process | lazy per-process `is_ready()` probe with short cache | entrypoint and Gunicorn workers are different processes |
 | Search/nearby classes in `app/db` | `catalog/managers.py` | all data access beside models |
 
 ## Testing strategy
@@ -190,7 +214,21 @@ Optional backends — why defaults stay on PostgreSQL:
   branches with fakes, and replica fallback (stub queryset + router with an
   unreachable replica path).
 - `test_geo.py` / `test_meili.py` use in-memory fake clients; `test_ingest.py`
-  covers upload guards, redaction, purge, confirm guards, trust bump, atomicity,
-  idempotent replay; `test_settings.py` subprocess-checks the settings split and
-  production fail-fast; `test_routers.py` unit-tests the router.
-- No network, Postgres, Redis, OSRM, or AI keys are required.
+  covers upload guards, redaction, DB persistence/fresh-worker reads, fail-closed
+  confirm guards (including missing `shop_id`), trust bump, atomicity,
+  commit-once/idempotent replay (incl. auto-matched jobs); `test_settings.py`
+  subprocess-checks the settings split, placeholder-secret rejection and
+  production fail-fast; `test_routers.py` unit-tests the router hint precedence.
+- `tests/integration/` (`@pytest.mark.integration`) covers real PostgreSQL:
+  migration 0002 DDL (extensions, generated `search_tsv`, `kambhaau_alias_text`
+  scalar/NULL safety, GIN/trgm/HNSW/GIST indexes, location trigger),
+  prefix + trigram search, PostGIS nearby, basket optimize, `seed_staples` real
+  run counts, and — with `POSTGRES_REPLICA_HOST` — `pg_stat_replication`
+  streaming plus router-selected replica reads vs primary writes. Without
+  `POSTGRES_HOST`/`INTEGRATION_DB=1` and `config.settings.integration` they are
+  auto-skipped with a clear reason, so no network, Postgres, Redis, OSRM, or AI
+  keys are required for the default `pytest` run. README documents how to run
+  them against the Compose stack; they are not run by CI.
+- Runtime dependencies (`requirements.txt`) are separated from test tooling
+  (`requirements-dev.txt`, includes `-r requirements.txt`); the container image
+  installs runtime only and CI installs dev.

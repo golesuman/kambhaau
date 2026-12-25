@@ -416,10 +416,22 @@ def optimize_basket(
                 )
             )
 
-        split_routes = _route_many(route, [candidate[-1] for candidate in split_candidates])
-        for candidate, route_result in zip(split_candidates, split_routes):
+        # Cheapest goods subtotal first: travel is never negative, so once a
+        # candidate's subtotal reaches the best split total found so far, no later
+        # (pricier) candidate can beat it. Route lookups are skipped for those.
+        split_candidates.sort(
+            key=lambda candidate: (
+                candidate[4],
+                str(candidate[0].id),
+                str(candidate[1].id),
+            )
+        )
+        for candidate in split_candidates:
+            shop_a, shop_b, lines_a, lines_b, subtotal, waypoints = candidate
+            if best_total is not None and subtotal >= best_total:
+                break
+            route_result = route(waypoints)
             routing.add(route_result.source)
-            shop_a, shop_b, lines_a, lines_b, subtotal, _ = candidate
             travel = travel_cost(route_result.km, request.travel_mode)
             total = money(subtotal + travel)
             if best_total is None or total < best_total:

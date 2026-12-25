@@ -41,12 +41,19 @@ UP_SQL: tuple[str, ...] = (
     "ALTER TABLE price_history ALTER COLUMN id SET DEFAULT uuid_generate_v7()",
     "ALTER TABLE ingestion_jobs ALTER COLUMN id SET DEFAULT uuid_generate_v7()",
     # --- Alias helper: JSONB array of strings -> space-joined text ----------
+    # Non-array JSONB (scalar/null) yields '' instead of erroring, so the
+    # generated search_tsv column and trigram alias index stay safe.
     """
     CREATE OR REPLACE FUNCTION kambhaau_alias_text(aliases JSONB)
     RETURNS TEXT LANGUAGE sql IMMUTABLE PARALLEL SAFE
     AS $$
-        SELECT COALESCE(string_agg(value, ' ' ORDER BY ord), '')
-        FROM jsonb_array_elements_text(aliases) WITH ORDINALITY AS t(value, ord)
+        SELECT CASE WHEN jsonb_typeof(aliases) = 'array'
+            THEN COALESCE((
+                SELECT string_agg(elem, ' ' ORDER BY ord)
+                FROM jsonb_array_elements_text(aliases) WITH ORDINALITY AS t(elem, ord)
+            ), '')
+            ELSE ''
+        END
     $$
     """,
     # --- shops.location GEOGRAPHY(Point, 4326) + trigger + GIST -------------

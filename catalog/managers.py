@@ -100,8 +100,14 @@ class KambhaauQuerySet(models.QuerySet):
     """Shared helpers for replica-aware evaluation and primary-only writes."""
 
     def execute_or_fallback(self) -> list[Any]:
-        """Evaluate on the router-chosen DB; retry once on primary on connection errors."""
+        """Evaluate on the router-chosen DB; retry once on primary on connection errors.
+
+        When the alias is already the primary there is nothing to fall back to,
+        so connection errors propagate instead of self-retrying.
+        """
         alias = self.db
+        if alias == DEFAULT_DB_ALIAS:
+            return list(self)
         try:
             return list(self)
         except (OperationalError, InterfaceError):
@@ -111,8 +117,14 @@ class KambhaauQuerySet(models.QuerySet):
             return list(self.using(DEFAULT_DB_ALIAS))
 
     def _write_db(self) -> str:
-        """Explicit alias if forced via .using(), else the router's write alias."""
-        return self._db or router.db_for_write(self.model, **self._hints)
+        """Always resolve the write alias through the router.
+
+        A chained ``.using("replica")`` is deliberately ignored for writes: the
+        production router maps every write to the primary, and write helpers
+        (``bulk_upsert_with_history``, ``register``, ``bump_trust``) must never
+        touch a standby even if a caller chained a read alias.
+        """
+        return router.db_for_write(self.model) or DEFAULT_DB_ALIAS
 
 
 class UserQuerySet(KambhaauQuerySet):
@@ -271,10 +283,10 @@ class ShopQuerySet(KambhaauQuerySet):
         return shop
 
     def rebuild_geo_index(self) -> int:
-        """Rebuild the Redis GEO read index from active shops; returns the shop count."""
+        """Rebuild the Redis GEO read index from active shops on the primary."""
         from services.geo import get_shop_geo_index
 
-        shops = self.active().execute_or_fallback()
+        shops = list(self.using(DEFAULT_DB_ALIAS).active())
         return get_shop_geo_index().rebuild(shops)
 
 
@@ -313,7 +325,7 @@ class CanonicalProductQuerySet(KambhaauQuerySet):
             from services.meili import get_meili_index
 
             index = get_meili_index()
-            if not index.ready:
+            if not index.is_ready():
                 return None
             return index.search(query, limit)
         except Exception:
@@ -349,24 +361,18 @@ class CanonicalProductQuerySet(KambhaauQuerySet):
         ]
 
     def _search_sqlite(self, alias: str, query: str, limit: int) -> list[Any]:
-        """SQLite/test path: evaluate the catalog and match normalized substrings.
+        """SQLite/test path: evaluate the catalog and keep products scoring >= floor.
 
-        JSON aliases are checked in Python because SQLite has no trigram index;
-        this mirrors the production trigram fallback semantics closely enough
-        for local runs and deterministic tests.
+        Uses the same ``product_score`` (bilingual similarity incl. typo tolerance)
+        as ranking, including JSON aliases, because SQLite has no trigram index.
+        This mirrors the production trigram fallback closely enough for local
+        runs and deterministic tests.
         """
-        from services.search_service import normalize
+        from services.search_service import SCORE_FLOOR, product_score
 
-        needle = normalize(query)
         matches: list[Any] = []
         for product in self.using(alias).order_by("name_en"):
-            names = [
-                product.name_en,
-                product.name_ne or "",
-                product.brand or "",
-                *(product.aliases or []),
-            ]
-            if any(needle in normalize(name) for name in names):
+            if product_score(query, product) >= SCORE_FLOOR:
                 matches.append(product)
                 if len(matches) >= limit:
                     break
@@ -470,3 +476,11 @@ class PriceHistoryQuerySet(KambhaauQuerySet):
 class IngestionJobQuerySet(KambhaauQuerySet):
     def for_user(self, user_id: str | uuid.UUID) -> "IngestionJobQuerySet":
         return self.filter(user_id=_as_uuid(user_id)).order_by("-created_at")
+
+    def by_id(self, job_id: str | uuid.UUID) -> "IngestionJobQuerySet":
+        """Filter by job UUID; malformed IDs match nothing instead of raising."""
+        try:
+            pk = uuid.UUID(str(job_id))
+        except (ValueError, TypeError, AttributeError):
+            return self.none()
+        return self.filter(pk=pk)

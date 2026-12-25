@@ -7,26 +7,22 @@ FROM pgvector/pgvector:pg16
 
 ARG PGUUIDV7_VERSION=1.8.0
 
+# pg_uuidv7 is compiled from source with PGXS so the image is architecture
+# independent (no prebuilt x86_64 .so copied in).
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-        ca-certificates curl postgresql-16-postgis-3; \
-    apt-get clean; \
-    rm -rf /var/lib/apt/lists/*
-
-# uuid_generate_v7() gives time-ordered UUIDs with better B-tree index locality.
-RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl; \
-    cd /tmp; \
-    curl -fsSLO "https://github.com/fboulnois/pg_uuidv7/releases/download/v${PGUUIDV7_VERSION}/pg_uuidv7.tar.gz"; \
-    curl -fsSLO "https://github.com/fboulnois/pg_uuidv7/releases/download/v${PGUUIDV7_VERSION}/SHA256SUMS"; \
-    grep 'pg_uuidv7.tar.gz' SHA256SUMS | sha256sum -c -; \
-    tar xf pg_uuidv7.tar.gz; \
-    cp 16/pg_uuidv7.so "$(pg_config --pkglibdir)"; \
-    cp pg_uuidv7--1.8.sql pg_uuidv7.control "$(pg_config --sharedir)/extension"; \
-    rm -rf /tmp/16 /tmp/pg_uuidv7.tar.gz /tmp/SHA256SUMS /tmp/pg_uuidv7--1.8.sql /tmp/pg_uuidv7.control; \
-    apt-get purge -y --auto-remove curl; \
+        ca-certificates curl \
+        postgresql-16-postgis-3 \
+        build-essential postgresql-server-dev-16; \
+    curl -fsSL "https://github.com/fboulnois/pg_uuidv7/archive/refs/tags/v${PGUUIDV7_VERSION}.tar.gz" \
+        -o /tmp/pg_uuidv7.tar.gz; \
+    mkdir -p /tmp/pg_uuidv7; \
+    tar -xzf /tmp/pg_uuidv7.tar.gz -C /tmp/pg_uuidv7 --strip-components=1; \
+    make -C /tmp/pg_uuidv7; \
+    make -C /tmp/pg_uuidv7 install; \
+    rm -rf /tmp/pg_uuidv7 /tmp/pg_uuidv7.tar.gz; \
+    apt-get purge -y --auto-remove build-essential postgresql-server-dev-16 curl; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*
 

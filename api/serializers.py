@@ -161,7 +161,7 @@ class BasketOptimizeRequestSerializer(serializers.Serializer):
     radius_km = serializers.FloatField(required=False, default=3.0)
     travel_mode = serializers.ChoiceField(choices=TRAVEL_MODES)
     allow_split_stops = serializers.BooleanField(required=False, default=True)
-    items = BasketItemRequestSerializer(many=True)
+    items = BasketItemRequestSerializer(many=True, max_length=100)
 
     def validate_user_lat(self, value: float) -> float:
         _require_finite(value, "user_lat")
@@ -177,8 +177,10 @@ class BasketOptimizeRequestSerializer(serializers.Serializer):
 
     def validate_radius_km(self, value: float) -> float:
         _require_finite(value, "radius_km")
-        if value <= 0:
-            raise serializers.ValidationError("radius_km must be greater than zero")
+        if not 0 < value <= 10:
+            raise serializers.ValidationError(
+                "radius_km must be greater than 0 and at most 10"
+            )
         return value
 
     def validate_items(self, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -284,11 +286,16 @@ class IngestItemSerializer(serializers.Serializer):
 
 
 class IngestJobSerializer(serializers.Serializer):
-    job_id = serializers.CharField()
+    """Serializes an ``IngestionJob`` model instance to the API job shape."""
+
+    job_id = serializers.CharField(source="id")
     status = serializers.CharField()
     input_type = serializers.CharField()
-    items = IngestItemSerializer(many=True)
+    items = serializers.SerializerMethodField()
     error_message = serializers.CharField(allow_null=True)
+
+    def get_items(self, job: Any) -> list[dict[str, Any]]:
+        return IngestItemSerializer(job.raw_extracted_json or [], many=True).data
 
 
 class IngestVoiceFormSerializer(serializers.Serializer):

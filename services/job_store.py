@@ -1,19 +1,25 @@
-"""In-process ingestion job store for the local/MVP runtime.
+"""Database-backed ingestion job store over the ``IngestionJob`` model.
 
-The API and the inline extractor share the ``JobRecord`` contract; production
-can replace this module with Redis/Postgres persistence without changing the
-routes. Jobs are processed inline in the request (see ``services.ingest``).
+Jobs live in the database so every Gunicorn worker can read and confirm the same
+job. Extracted items (already redacted) are persisted as JSON dicts in
+``IngestionJob.raw_extracted_json``; raw upload bytes are never stored in the
+database or written to disk.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
-from catalog.ids import uuid7_string
+from catalog.models import IngestionJob, User
 
 InputType = Literal["voice", "receipt_photo", "shelf_photo", "shopping_list_photo"]
+
+# Internal submitter used until real phone/OTP auth exists. Jobs need a NOT NULL
+# user_id FK; real submissions by this user are stored as submitted_by=NULL.
+DEMO_USER_PHONE = "0000000000"
+DEMO_USER_NAME = "Demo submitter"
 
 
 class JobStatus(str, Enum):
@@ -42,50 +48,37 @@ class IngestItem:
     needs_review: bool = True
 
 
-@dataclass
-class JobRecord:
-    job_id: str
-    user_id: str
-    input_type: InputType
-    status: JobStatus = JobStatus.pending
-    shop_id: str | None = None
-    temp_path: str | None = None
-    raw_payload: bytes = b""
-    items: list[IngestItem] = field(default_factory=list)
-    error_message: str | None = None
-
-
-_JOBS: dict[str, JobRecord] = {}
-
-
-def DEMO_USER_ID() -> str:
-    """Stable non-personal id used until real phone/OTP auth lands."""
-    return "00000000-0000-7000-8000-000000000000"
-
-
-def create_job(
-    *,
-    input_type: InputType,
-    raw_payload: bytes,
-    shop_id: str | None = None,
-    temp_path: str | None = None,
-) -> JobRecord:
-    job = JobRecord(
-        job_id=uuid7_string(),
-        user_id=DEMO_USER_ID(),
-        input_type=input_type,
-        shop_id=shop_id,
-        temp_path=temp_path,
-        raw_payload=raw_payload,
+def get_demo_user() -> User:
+    """Return (creating lazily on the primary) the internal demo submitter row."""
+    user, _created = (
+        User.objects.using("default")
+        .get_or_create(
+            phone_number=DEMO_USER_PHONE,
+            defaults={"full_name": DEMO_USER_NAME, "role": "shopper"},
+        )
     )
-    _JOBS[job.job_id] = job
-    return job
+    return user
 
 
-def get_job(job_id: str) -> JobRecord | None:
-    return _JOBS.get(job_id)
+def create_job(*, input_type: InputType, shop_id: str | None = None) -> IngestionJob:
+    """Persist a new pending job (multi-worker safe; no in-memory state)."""
+    return IngestionJob.objects.using("default").create(
+        user=get_demo_user(),
+        shop_id=shop_id,
+        input_type=input_type,
+        status=JobStatus.pending.value,
+    )
 
 
-def clear() -> None:
-    """Test helper: reset job state without touching other modules."""
-    _JOBS.clear()
+def get_job(job_id: str) -> IngestionJob | None:
+    return IngestionJob.objects.by_id(job_id).first()
+
+
+def items_from_job(job: IngestionJob) -> list[IngestItem]:
+    """Rebuild ingest items from the persisted redacted JSON list."""
+    raw_items = job.raw_extracted_json or []
+    return [IngestItem(**entry) for entry in raw_items if isinstance(entry, dict)]
+
+
+def items_to_json(items: list[IngestItem]) -> list[dict[str, Any]]:
+    return [asdict(item) for item in items]

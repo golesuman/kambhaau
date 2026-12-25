@@ -16,7 +16,6 @@ import pytest
 from rest_framework.test import APIClient
 
 from catalog.models import CanonicalProduct, Shop, ShopPrice, User
-from services.job_store import clear as clear_jobs
 from services.optimizer import Point, RouteResult, haversine_route_km
 from services.search_cache import search_cache
 
@@ -172,10 +171,10 @@ def make_user(
 
 @pytest.fixture(autouse=True)
 def _isolate_in_process_state():
-    clear_jobs()
+    # Jobs now live in the database (rolled back per django_db test); only the
+    # in-process search cache needs explicit resetting between tests.
     search_cache.clear()
     yield
-    clear_jobs()
     search_cache.clear()
 
 

@@ -66,6 +66,22 @@ def test_read_respects_using_hint(router) -> None:
     assert router.db_for_read(Shop, using="replica") == "replica"
 
 
+def test_explicit_using_hint_beats_instance_hint(router) -> None:
+    primary_instance = Shop()
+    primary_instance._state.db = "default"
+    replica_instance = Shop()
+    replica_instance._state.db = "replica"
+
+    assert (
+        router.db_for_read(Shop, using="replica", instance=primary_instance)
+        == "replica"
+    )
+    assert (
+        router.db_for_read(Shop, using="default", instance=replica_instance)
+        == "default"
+    )
+
+
 def test_allow_migrate_only_primary(router) -> None:
     assert router.allow_migrate("default", "catalog") is True
     assert router.allow_migrate("replica", "catalog") is False

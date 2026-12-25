@@ -60,17 +60,20 @@ DEPLOY_USER=ubuntu \
 
 What it does:
 
-1. `apt-get` installs `docker.io` (falls back to `https://get.docker.com` if
-   unavailable), a Compose plugin (`docker-compose-v2` / `docker-compose-plugin`
-   / `docker-compose` fallback), `git`, `openssl`, `ufw`; enables Docker.
+1. `apt-get` installs `docker.io` (distro package only; no remote script is piped
+   into a shell — if `docker.io` is unavailable the script fails with instructions
+   to add Docker's apt repository manually), a Compose plugin (`docker-compose-v2`
+   / `docker-compose-plugin` / `docker-compose`; hard fail if none installs),
+   `git`, `openssl`, `openssh-client`, `ufw`; enables Docker.
 2. `ufw` allows OpenSSH, 80/tcp, 443/tcp and enables the firewall.
 3. Adds `DEPLOY_USER` to the `docker` group (log out/in for the group to apply).
 4. Generates/keeps `~<DEPLOY_USER>/.ssh/kambhaau_deploy` and adds a
    `Host github.com` block with `IdentityFile` to `~<DEPLOY_USER>/.ssh/config`,
    then prints the public key. Re-runs keep the existing key.
 5. Clones `REPO_URL` into `APP_DIR` when `APP_DIR/.git` is absent (re-runs skip).
-6. If `APP_DIR/.env` is missing, copies `.env.production.example` → `.env` and
-   replaces `POSTGRES_PASSWORD`, `DJANGO_SECRET_KEY`, `ADMIN_TOKEN`, and
+6. If `APP_DIR/.env` is missing, copies `.env.production.example` → `.env`, sets
+   `chmod 600` immediately (before any secret is written), and replaces
+   `POSTGRES_PASSWORD`, `DJANGO_SECRET_KEY`, `ADMIN_TOKEN`, and
    `POSTGRES_REPLICATION_PASSWORD` with `openssl rand -hex` secrets. **An existing
    `.env` is never overwritten.**
 
@@ -91,8 +94,10 @@ Edit `/opt/kambhaau-django/.env` and set at least:
 - optional: `ENABLE_REPLICA=1` and `POSTGRES_REPLICA_HOST=postgres-replica` for
   the demo read replica (see "Read replica operations" below)
 
-`chmod 600 .env`; the file is gitignored so `git reset --hard origin/main` never
-touches it. Never commit `.env`.
+`chmod 600 .env` (bootstrap already does this before filling secrets). The file
+is gitignored and untracked, so checking out a deploy SHA never touches it.
+Never commit `.env`. Production settings reject placeholder values for
+`DJANGO_SECRET_KEY`, `ADMIN_TOKEN` (and require the token ≥16 chars).
 
 ## 5. DNS, firewall, and Caddy HTTPS
 
@@ -125,14 +130,43 @@ secrets/variables there if you prefer. Values are never printed by the workflow.
 | Secret | `SERVER_HOST` | yes | server hostname/IP for SSH |
 | Secret | `SERVER_USER` | yes | SSH deploy user (needs docker access) |
 | Secret | `SERVER_SSH_KEY` | yes | private SSH key (written to `$RUNNER_TEMP/deploy_key`, mode 600, removed on exit) |
-| Secret | `SERVER_PORT` | no | SSH port; defaults to `22` |
+| Secret | `SERVER_KNOWN_HOSTS` | yes | pinned server host key line(s) in `known_hosts` format; written to `~/.ssh/known_hosts` (mode 600) |
+| Secret | `SERVER_PORT` | no | SSH port; defaults to `22`; non-22 entries in `SERVER_KNOWN_HOSTS` use `[host]:port` format |
 | Variable | `APP_URL` | recommended | `environment.url` and public `GET <APP_URL>/health` check; skipped with a notice when unset |
 | Variable | `APP_DIR` | no | checkout path; defaults to `/opt/kambhaau-django`; must be an absolute path without spaces |
 
 `deploy.yml` validates that the required secrets are non-empty and emits a clear
-`::error::Missing required secret: ...` message before attempting SSH. Host keys
-are collected at deploy time with `ssh-keyscan -p <port> -H <host>` and
-`StrictHostKeyChecking=yes` is enforced.
+`::error::Missing required secret: ...` message before attempting SSH. There is
+**no TOFU**: host keys are never fetched or scanned at deploy time; the workflow
+writes `SERVER_KNOWN_HOSTS` to `~/.ssh/known_hosts` and enforces
+`StrictHostKeyChecking=yes`.
+
+### Capturing and verifying `SERVER_KNOWN_HOSTS` out-of-band
+
+1. Obtain the server's public host key(s) and fingerprint through a trusted
+   channel (provider web/serial console, or a previously trusted SSH session).
+   On the server, for example:
+
+   ```sh
+   ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub   # SHA256 fingerprint
+   cat /etc/ssh/ssh_host_ed25519_key.pub              # "<type> <base64> [comment]"
+   ```
+
+2. Build a `known_hosts` line from that public key. Use the bare hostname for
+   port 22, or `[host]:port` for any other port:
+
+   ```text
+   <SERVER_HOST> ssh-ed25519 AAAA...
+   [<SERVER_HOST>]:<SERVER_PORT> ssh-ed25519 AAAA...     # when SERVER_PORT != 22
+   ```
+
+   Verify the fingerprint of the line you built (`ssh-keygen -lf`) matches the
+   fingerprint printed on the server in step 1. Add additional host key types
+   (rsa/ecdsa) only if you want them pinned too; ed25519 is recommended.
+
+3. After the fingerprints match, paste the verified line(s) into the
+   `SERVER_KNOWN_HOSTS` secret. Update the secret whenever the server's host keys
+   are rotated.
 
 The read replica is enabled on the server side in `.env` (`ENABLE_REPLICA=1`,
 `POSTGRES_REPLICA_HOST=postgres-replica`); `scripts/deploy.sh` reads
@@ -145,21 +179,28 @@ No extra workflow secret/variable is required.
 - **Actions → Deploy → Run workflow** (`workflow_dispatch`).
 
 `deploy.yml` runs with `concurrency: production` (`cancel-in-progress: false`),
-then over SSH as `SERVER_USER`:
+then over SSH as `SERVER_USER`. It deploys the exact commit that triggered the
+workflow (`github.sha`), not "whatever is on main":
 
 ```sh
 cd "$APP_DIR"
+# Abort if tracked files were modified locally (untracked .env is fine):
+[ -z "$(git status --porcelain --untracked-files=no)" ] || exit 1
 git fetch --prune origin main
-git checkout main || git checkout -B main origin/main
-git reset --hard origin/main      # tracked files only; .env is gitignored and untouched
+git cat-file -e "${DEPLOY_SHA}^{commit}" 2>/dev/null || git fetch --depth=1 origin "$DEPLOY_SHA"
+git checkout --detach "$DEPLOY_SHA"
 chmod +x scripts/deploy.sh
 ./scripts/deploy.sh
 ```
 
+Git never discards local changes: a dirty tracked working tree aborts the deploy
+with an error (clean it up manually on the server). `.env` is untracked and
+ignored, so it is untouched by checkout.
+
 `scripts/deploy.sh` (idempotent):
 
-1. `docker compose pull redis` / `pull postgres-primary` (best effort; the
-   PostgreSQL image is built locally from `ops/postgres`).
+1. `docker compose pull redis` (best effort); the PostgreSQL and web images are
+   built locally from `ops/postgres` and `Dockerfile`.
 2. `docker compose up -d --build postgres-primary redis` (plus `--profile replica`
    when `ENABLE_REPLICA=1`).
 3. `docker compose run --rm web python manage.py migrate --noinput` — primary
@@ -186,20 +227,28 @@ docker compose exec web python manage.py seed_staples --dry-run   # 150 / 10 / 1
 docker compose exec web python manage.py seed_staples             # load pilot data
 ```
 
+Real-PostgreSQL integration tests (not run by deploy or CI) cover the
+PostgreSQL-only paths and the streaming replica; see the README section
+"PostgreSQL integration tests (opt-in, not run by default)" for the env vars and
+commands.
+
 ## 9. Rollback
 
 - Application rollback (preferred for this repo's workflow): revert the bad
-  commit on `main` (`git revert <sha>` and push) so the normal deploy path runs.
-- Emergency server-side rollback:
+  commit on `main` (`git revert <sha>` and push). The resulting workflow deploys
+  the new revert commit's exact SHA through the normal path.
+- Emergency server-side rollback (detached checkout of a known-good SHA):
 
   ```sh
   cd /opt/kambhaau-django
+  git status --porcelain --untracked-files=no   # must be empty
   git fetch origin
-  git checkout <previous-good-sha>
+  git checkout --detach <previous-good-sha>
   ./scripts/deploy.sh
   ```
 
-  The next push to `main` will reset the checkout back to `origin/main`.
+  The next push/manual workflow run will check out that run's `github.sha`
+  instead (detached HEAD is expected and not an error).
 - Database: migrations are forward-only in production. `0002_postgres_objects`
   has a vendor-guarded reverse, but reversing a migration that dropped/rewrote
   data is risky — prefer a forward fix migration. Take a `pg_dump` backup before
@@ -316,7 +365,8 @@ and redeploy — the app stops routing reads to the standby.
 
 | Symptom | Cause / fix |
 | --- | --- |
-| `Host key verification failed` | server host key changed or `ssh-keyscan` could not reach the host on `SERVER_PORT`; verify port/firewall and that the host is reachable from GitHub-hosted runners |
+| `Host key verification failed` | `SERVER_KNOWN_HOSTS` is missing/stale or formatted for the wrong port (non-22 entries need `[host]:port`). Re-capture the host key out-of-band (see "Capturing and verifying `SERVER_KNOWN_HOSTS`") and update the secret. There is no deploy-time host-key fetch fallback. |
+| `ERROR: tracked local modifications in ...` from deploy | someone edited tracked files in `APP_DIR` on the server; inspect `git status --short --untracked-files=no` and discard/commit manually. `.env` and other untracked files do not block deploys. |
 | `Permission denied (publickey)` | `SERVER_SSH_KEY` does not match a key in `~<SERVER_USER>/.ssh/authorized_keys`; check `SERVER_USER`, key type, and that the private key includes its header/footer |
 | `permission denied while trying to connect to the Docker daemon socket` | user not in `docker` group or session not refreshed after `usermod`: re-login over SSH (or run deploy as root) |
 | `ERROR: missing .env` from `deploy.sh` | run bootstrap or create `.env` from `.env.production.example` on the server |

@@ -25,12 +25,14 @@ jobs:
           SERVER_HOST: ${{ secrets.SERVER_HOST }}
           SERVER_USER: ${{ secrets.SERVER_USER }}
           SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SERVER_KNOWN_HOSTS: ${{ secrets.SERVER_KNOWN_HOSTS }}
           SERVER_PORT: ${{ secrets.SERVER_PORT || '22' }}
           APP_DIR: ${{ vars.APP_DIR }}
+          DEPLOY_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           missing=0
-          for name in SERVER_HOST SERVER_USER SERVER_SSH_KEY; do
+          for name in SERVER_HOST SERVER_USER SERVER_SSH_KEY SERVER_KNOWN_HOSTS; do
             if [ -z "${!name:-}" ]; then
               echo "::error::Missing required secret: ${name}"
               missing=1
@@ -40,6 +42,10 @@ jobs:
             echo "::error::secrets.SERVER_PORT must be a numeric port (or unset to default to 22)"
             missing=1
           fi
+          if ! printf '%s' "${DEPLOY_SHA:-}" | grep -qE '^[0-9a-f]{40}$'; then
+            echo "::error::github.sha is not a full commit SHA"
+            missing=1
+          fi
           if [ -n "${APP_DIR:-}" ] && ! printf '%s' "$APP_DIR" | grep -qE '^/[A-Za-z0-9._/-]+$'; then
             echo "::error::vars.APP_DIR must be an absolute path without spaces or special characters"
             missing=1
@@ -47,40 +53,57 @@ jobs:
           if [ "$missing" -ne 0 ]; then
             exit 1
           fi
-          echo "Deployment target: ${SERVER_USER}@${SERVER_HOST}:${SERVER_PORT} (dir: ${APP_DIR:-/opt/kambhaau-django})"
+          echo "Deployment target: ${SERVER_USER}@${SERVER_HOST}:${SERVER_PORT} commit ${DEPLOY_SHA} (dir: ${APP_DIR:-/opt/kambhaau-django})"
 
       - name: Deploy over SSH
         env:
           SERVER_HOST: ${{ secrets.SERVER_HOST }}
           SERVER_USER: ${{ secrets.SERVER_USER }}
           SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SERVER_KNOWN_HOSTS: ${{ secrets.SERVER_KNOWN_HOSTS }}
           SERVER_PORT: ${{ secrets.SERVER_PORT || '22' }}
           APP_DIR: ${{ vars.APP_DIR || '/opt/kambhaau-django' }}
+          DEPLOY_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if ! printf '%s' "$APP_DIR" | grep -qE '^/[A-Za-z0-9._/-]+$'; then
             echo "::error::vars.APP_DIR must be an absolute path without spaces or special characters"
             exit 1
           fi
+          if ! printf '%s' "$DEPLOY_SHA" | grep -qE '^[0-9a-f]{40}$'; then
+            echo "::error::github.sha is not a full commit SHA"
+            exit 1
+          fi
           umask 077
+          mkdir -p "${HOME}/.ssh"
+          chmod 700 "${HOME}/.ssh"
           KEY_FILE="${RUNNER_TEMP}/deploy_key"
           trap 'rm -f "${KEY_FILE}"' EXIT
           printf '%s\n' "$SERVER_SSH_KEY" > "$KEY_FILE"
           chmod 600 "$KEY_FILE"
-          mkdir -p "${HOME}/.ssh"
-          chmod 700 "${HOME}/.ssh"
-          ssh-keyscan -p "$SERVER_PORT" -H "$SERVER_HOST" >> "${HOME}/.ssh/known_hosts" 2>/dev/null
+          # Pinned host key from secrets.SERVER_KNOWN_HOSTS (captured and verified
+          # out-of-band; see docs/deployment.md). No host-key scanning / TOFU here.
+          printf '%s\n' "$SERVER_KNOWN_HOSTS" > "${HOME}/.ssh/known_hosts"
           chmod 600 "${HOME}/.ssh/known_hosts"
           ssh -i "$KEY_FILE" -p "$SERVER_PORT" \
             -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="${HOME}/.ssh/known_hosts" \
             "${SERVER_USER}@${SERVER_HOST}" \
-            APP_DIR="$APP_DIR" 'bash -s' <<'REMOTE'
+            APP_DIR="$APP_DIR" DEPLOY_SHA="$DEPLOY_SHA" 'bash -s' <<'REMOTE'
           set -euo pipefail
           cd "$APP_DIR"
+          # Refuse to deploy over tracked local edits; .env is untracked/ignored.
+          if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+            echo "ERROR: tracked local modifications in $APP_DIR; clean them up manually before deploying:" >&2
+            git status --short --untracked-files=no >&2
+            exit 1
+          fi
           git fetch --prune origin main
-          git checkout main 2>/dev/null || git checkout -B main origin/main
-          # .env is gitignored, so resetting tracked files leaves server secrets untouched.
-          git reset --hard origin/main
+          if ! git cat-file -e "${DEPLOY_SHA}^{commit}" 2>/dev/null; then
+            git fetch --depth=1 origin "$DEPLOY_SHA"
+          fi
+          # Deploy the exact commit that triggered the workflow (detached HEAD).
+          git checkout --detach "$DEPLOY_SHA"
           chmod +x scripts/deploy.sh
           ./scripts/deploy.sh
           REMOTE

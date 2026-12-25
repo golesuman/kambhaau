@@ -1,8 +1,9 @@
 """Multimodal ingestion with a deterministic local extractor (sync, inline).
 
-Live Gemini/Whisper adapters are enabled by env keys in a later phase; unit
-tests and local runs never call an external AI service. Jobs execute inline in
-the API process because the in-process job store is not shared with a worker.
+Jobs are persisted through the ``IngestionJob`` model (see ``services.job_store``)
+so any Gunicorn worker can read or confirm them. Extraction runs inline on the
+request's in-memory upload bytes; raw bytes are never persisted or written to
+disk. Live Gemini/Whisper adapters are enabled by env keys in a later phase.
 """
 
 from __future__ import annotations
@@ -14,14 +15,15 @@ from dataclasses import dataclass
 from typing import Any
 
 from services.job_store import (
-    DEMO_USER_ID,
     IngestItem,
-    JobRecord,
     JobStatus,
+    get_demo_user,
     get_job,
+    items_from_job,
+    items_to_json,
 )
 from services.matcher import MATCH_THRESHOLD, resolve_product
-from services.privacy import purge_upload, redact_pii
+from services.privacy import redact_pii
 
 _SOURCE_BY_INPUT = {
     "voice": "merchant_voice",
@@ -131,21 +133,32 @@ def _parse_extracted_item(raw: Mapping[str, Any]) -> ExtractedItem:
     )
 
 
-def process_job(job_id: str) -> JobRecord | None:
-    """Extract, redact, resolve, and purge a job's raw payload."""
+def _save_failure(job: Any, message: str) -> None:
+    job.raw_extracted_json = []
+    job.status = JobStatus.failed.value
+    job.error_message = message
+    job.save(update_fields=["raw_extracted_json", "status", "error_message"])
+
+
+def process_job(job_id: str, payload: bytes) -> Any:
+    """Extract, redact and resolve a job's in-memory payload; persist items.
+
+    Every non-failed job ends in ``needs_review`` even when all items
+    auto-matched: items are pre-resolved but prices are only written by
+    confirmation (``committed_at`` marks the one-time commit).
+    """
     from catalog.models import CanonicalProduct
 
     job = get_job(job_id)
     if job is None:
         return None
-    job.status = JobStatus.processing
-    job.items = []
+    job.status = JobStatus.processing.value
     job.error_message = None
+    job.save(update_fields=["status", "error_message"])
     try:
-        raw_items = extract_candidates(job.raw_payload)
+        raw_items = extract_candidates(payload)
         if not raw_items:
-            job.status = JobStatus.failed
-            job.error_message = "extraction produced no line items"
+            _save_failure(job, "extraction produced no line items")
             return job
         products = (
             CanonicalProduct.objects.all()
@@ -175,7 +188,7 @@ def process_job(job_id: str) -> JobRecord | None:
                 IngestItem(
                     raw_name=redact_pii(extracted.raw_name),
                     normalized_name=redact_pii(normalized),
-                    brand=extracted.brand,
+                    brand=redact_pii(extracted.brand) if extracted.brand else None,
                     unit_value=extracted.unit_value,
                     unit_type=extracted.unit_type,
                     qty=extracted.qty,
@@ -186,75 +199,79 @@ def process_job(job_id: str) -> JobRecord | None:
                     needs_review=product_id is None,
                 )
             )
-        job.items = items
-        job.status = (
-            JobStatus.needs_review
-            if any(item.needs_review for item in items)
-            else JobStatus.completed
-        )
+        job.raw_extracted_json = items_to_json(items)
+        job.status = JobStatus.needs_review.value
+        job.error_message = None
+        job.save(update_fields=["raw_extracted_json", "status", "error_message"])
     except Exception as exc:  # worker must record failure, not lose the job
-        job.items = []
-        job.status = JobStatus.failed
-        job.error_message = f"extraction failed: {type(exc).__name__}"
-    finally:
-        if job.temp_path:
-            purge_upload(job.temp_path)
-            job.temp_path = None
-        job.raw_payload = b""
+        _save_failure(job, f"extraction failed: {type(exc).__name__}")
     return job
 
 
-def confirm_job(job_id: str, resolutions: Sequence[ConfirmResolution]) -> JobRecord:
-    """Commit confirmed/edited items as prices, history and trust in one transaction."""
+def confirm_job(job_id: str, resolutions: Sequence[ConfirmResolution]) -> Any:
+    """Commit confirmed/edited items once: prices, history and trust atomically."""
     from django.db import router, transaction
+    from django.utils import timezone
 
-    from catalog.models import ShopPrice, User
+    from catalog.models import IngestionJob, ShopPrice, User
 
     job = get_job(job_id)
     if job is None:
         raise KeyError(job_id)
-    if job.status == JobStatus.completed:
-        return job  # idempotent replay: no side effects on an already committed job
-    if job.status != JobStatus.needs_review:
+    if job.committed_at is not None:
+        return job  # idempotent replay: already committed, zero writes
+    if job.status != JobStatus.needs_review.value:
         raise ValueError(
-            f"job must be in needs_review state to confirm (is {job.status.value})"
+            f"job must be in needs_review state to confirm (is {job.status})"
         )
-    if not job.items:
+    items = items_from_job(job)
+    if not items:
         raise ValueError("job has no items to confirm")
     for resolution in resolutions:
-        if not 0 <= resolution.item_index < len(job.items):
+        if not 0 <= resolution.item_index < len(items):
             raise ValueError(f"item_index {resolution.item_index} is out of range")
-        item = job.items[resolution.item_index]
+        item = items[resolution.item_index]
         item.suggested_product_id = resolution.canonical_product_id
         item.needs_review = False
-    if any(item.needs_review for item in job.items):
+    if any(item.needs_review for item in items):
         raise ValueError("all items need a canonical product before confirmation")
-    if any(item.price_npr <= 0 for item in job.items):
+    if any(item.price_npr <= 0 for item in items):
         raise ValueError("all items need a positive price_npr before confirmation")
+    if not job.shop_id:
+        raise ValueError("job has no shop_id; cannot commit prices")
 
-    # The placeholder demo user has no users row; writing its id as a FK would
-    # violate the constraint. Real OTP auth will supply a real id in a later phase.
-    submitted_by = None if job.user_id == DEMO_USER_ID() else job.user_id
+    # The internal demo submitter has no real identity; store NULL as submitted_by
+    # and skip its trust bump. Real users get the FK and the trust bump.
+    demo_user = get_demo_user()
+    submitted_by = None if str(job.user_id) == str(demo_user.id) else str(job.user_id)
     entries = [
         {
-            "shop_id": job.shop_id,
+            "shop_id": str(job.shop_id),
             "product_id": str(item.suggested_product_id),
             "price_npr": item.price_npr,
             "source_type": _SOURCE_BY_INPUT.get(job.input_type, "crowd_manual"),
             "submitted_by": submitted_by,
             "confidence_score": item.confidence,
         }
-        for item in job.items
+        for item in items
     ]
     write_db = router.db_for_write(ShopPrice)
+    now = timezone.now()
     with transaction.atomic(using=write_db):
         ShopPrice.objects.bulk_upsert_with_history(entries)
         if submitted_by is not None:
             User.objects.bump_trust(submitted_by)
-    job.status = JobStatus.completed
+        IngestionJob.objects.using(write_db).filter(pk=job.pk).update(
+            raw_extracted_json=items_to_json(items),
+            status=JobStatus.completed.value,
+            error_message=None,
+            committed_at=now,
+            completed_at=now,
+        )
+    job.refresh_from_db(using=write_db)
     return job
 
 
-def run_now(job_id: str) -> JobRecord | None:
+def run_now(job_id: str, payload: bytes) -> Any:
     """Same-path inline execution used by the API."""
-    return process_job(job_id)
+    return process_job(job_id, payload)

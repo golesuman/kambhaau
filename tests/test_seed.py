@@ -62,10 +62,11 @@ def test_seed_dry_run_prints_counts_without_writing() -> None:
     out = io.StringIO()
     call_command("seed_staples", "--dry-run", stdout=out)
     text = out.getvalue()
-    assert "150 staples" in text
+    assert "Dry run: would seed 150 staples" in text
     assert "10 shops" in text
     assert "1500 prices" in text
-    assert "Dry run" in text
+    assert "no database writes performed" in text
+    assert "Seeded " not in text
     assert CanonicalProduct.objects.count() == 0
     assert Shop.objects.count() == 0
     assert ShopPrice.objects.count() == 0

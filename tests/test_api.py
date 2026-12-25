@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import connection
+from django.db import IntegrityError, connection
 from django.test.utils import CaptureQueriesContext
 
+from catalog.ids import new_uuid
 from catalog.models import PriceHistory, Shop, ShopPrice
 from services.optimizer import haversine_route_km, money
 from tests.conftest import make_price, make_product, make_shop, make_user
@@ -94,6 +97,13 @@ def test_search_limit_cap_and_validation(client) -> None:
         response = client.get("/api/v1/search", params)
         assert response.status_code == 422, params
         assert _expect_error_envelope(response.json())["code"] == "validation_failed"
+
+
+def test_search_typo_finds_product_without_exact_alias(client) -> None:
+    rice = make_product("Jeera Masino Rice", name_ne=None, aliases=["chaamal"])
+    response = client.get("/api/v1/search", {"q": "chamal"})
+    assert response.status_code == 200
+    assert str(rice.id) in [r["id"] for r in response.json()["results"]]
 
 
 def test_search_honours_limit(client) -> None:
@@ -349,6 +359,19 @@ def test_basket_optimize_validation_envelope(client) -> None:
             "items": [{"product_id": str(rice.id), "qty": 1}],
         },
         {
+            "user_lat": 27.67,
+            "user_lng": 85.32,
+            "travel_mode": "motorbike",
+            "radius_km": 11,
+            "items": [{"product_id": str(rice.id), "qty": 1}],
+        },
+        {
+            "user_lat": 27.67,
+            "user_lng": 85.32,
+            "travel_mode": "motorbike",
+            "items": [{"product_id": str(rice.id), "qty": 1}] * 101,
+        },
+        {
             "user_lat": 91,
             "user_lng": 85.32,
             "travel_mode": "motorbike",
@@ -471,6 +494,82 @@ def test_manual_prices_upsert_and_validation(client) -> None:
     assert PriceHistory.objects.count() == 3
 
 
+def test_manual_prices_unknown_references_return_field_422(client) -> None:
+    shop_row = make_shop()
+    product_row = make_product("Rice", name_ne=None, aliases=[])
+    response = client.post(
+        "/api/v1/prices/manual",
+        [
+            {
+                "shop_id": str(new_uuid()),
+                "product_id": str(product_row.id),
+                "price_npr": 10,
+                "source_type": "merchant_manual",
+            },
+            {
+                "shop_id": str(shop_row.id),
+                "product_id": str(new_uuid()),
+                "price_npr": 10,
+                "source_type": "merchant_manual",
+            },
+        ],
+        format="json",
+    )
+    assert response.status_code == 422
+    error = _expect_error_envelope(response.json())
+    assert error["code"] == "validation_failed"
+    details = {detail["field"]: detail["reason"] for detail in error["details"]}
+    assert details["0.shop_id"] == "shop not found"
+    assert details["1.product_id"] == "product not found"
+    assert ShopPrice.objects.count() == 0
+    assert PriceHistory.objects.count() == 0
+
+
+def test_malformed_json_maps_to_422_envelope(client) -> None:
+    response = client.post(
+        "/api/v1/basket/optimize", data="{not json", content_type="application/json"
+    )
+    assert response.status_code == 422
+    error = _expect_error_envelope(response.json())
+    assert error["code"] == "validation_failed"
+    assert error["details"] == [{"field": "body", "reason": "malformed JSON"}]
+
+
+def test_oversized_request_body_maps_to_413_envelope(client, settings) -> None:
+    settings.DATA_UPLOAD_MAX_MEMORY_SIZE = 100
+    raw = json.dumps(
+        {
+            "user_lat": 27.67,
+            "user_lng": 85.32,
+            "travel_mode": "motorbike",
+            "items": [{"product_id": str(new_uuid()), "qty": 1}],
+        }
+    )
+    assert len(raw) > 100
+    response = client.post(
+        "/api/v1/basket/optimize", data=raw, content_type="application/json"
+    )
+    assert response.status_code == 413
+    error = _expect_error_envelope(response.json())
+    assert error["code"] == "payload_too_large"
+
+
+def test_integrity_errors_map_to_generic_422_envelope() -> None:
+    from api.exceptions import error_envelope_handler
+
+    exc = IntegrityError(
+        'duplicate key value violates unique constraint "secret_constraint"'
+    )
+    response = error_envelope_handler(exc, {})
+    assert response is not None
+    assert response.status_code == 422
+    body = response.data
+    assert body["error"]["code"] == "validation_failed"
+    assert body["error"]["details"] == []
+    assert "secret_constraint" not in json.dumps(body)
+    assert "duplicate key" not in json.dumps(body)
+
+
 def test_shop_registration_and_validation(client) -> None:
     owner = make_user("9811111111", role="merchant")
     response = client.post(
@@ -502,6 +601,23 @@ def test_shop_registration_and_validation(client) -> None:
         bad = client.post("/api/v1/shops", body, format="json")
         assert bad.status_code == 422, body
         assert _expect_error_envelope(bad.json())["code"] == "validation_failed"
+
+    missing_owner = client.post(
+        "/api/v1/shops",
+        {
+            "name": "Ghost Owner",
+            "lat": 27.67,
+            "lng": 85.32,
+            "owner_id": str(new_uuid()),
+        },
+        format="json",
+    )
+    assert missing_owner.status_code == 422
+    owner_error = _expect_error_envelope(missing_owner.json())
+    assert owner_error["code"] == "validation_failed"
+    assert owner_error["details"] == [
+        {"field": "owner_id", "reason": "owner not found"}
+    ]
     assert Shop.objects.count() == 1
 
 

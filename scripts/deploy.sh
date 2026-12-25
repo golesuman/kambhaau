@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Server-side deploy for the KamBhaau Django stack (idempotent).
 # Run from the repository checkout on the server after updating the working
-# tree (the GitHub workflow runs `git fetch/reset --hard origin/main` first).
+# tree (the GitHub workflow checks out the exact deployed SHA first).
 #
 # Assumptions:
 #   - Docker Engine + Compose plugin (v2) are installed and usable by this user
@@ -47,9 +47,8 @@ if [ "$ENABLE_REPLICA" = "1" ]; then
   echo "Read replica profile enabled (ENABLE_REPLICA=1)"
 fi
 
-echo "==> Pulling base images (best effort; the postgres image is built locally)"
+echo "==> Pulling Redis base image (best effort; postgres and web are built locally)"
 "${COMPOSE[@]}" "${PROFILE_ARGS[@]}" pull redis || true
-"${COMPOSE[@]}" "${PROFILE_ARGS[@]}" pull postgres-primary || true
 
 echo "==> Starting PostgreSQL primary and Redis"
 "${COMPOSE[@]}" "${PROFILE_ARGS[@]}" up -d --build postgres-primary redis

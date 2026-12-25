@@ -1,10 +1,12 @@
-"""Settings-split tests: database builder, replica opt-in, and production fail-fast."""
+"""Settings-split tests: database builder, replica opt-in, fail-closed secrets."""
 
 from __future__ import annotations
 
 import os
 import subprocess
 import sys
+
+import pytest
 
 from config.settings.base import BASE_DIR, build_databases
 
@@ -14,6 +16,7 @@ _STRIPPED_ENV_KEYS = {
     "DJANGO_ALLOWED_HOSTS",
     "DJANGO_DEBUG",
     "ALLOW_INSECURE_DEV",
+    "ADMIN_TOKEN",
     "POSTGRES_REPLICA_HOST",
     "POSTGRES_REPLICA_PORT",
     "POSTGRES_REPLICA_DB",
@@ -21,8 +24,13 @@ _STRIPPED_ENV_KEYS = {
     "POSTGRES_REPLICA_PASSWORD",
 }
 
+GOOD_SECRET = "ci-only-secret-key-0123456789abcdef0123456789abcdef"
+GOOD_ADMIN_TOKEN = "ci-only-admin-token-0123456789abcdef"
 
-def _run_settings_probe(settings_module: str, extra_env: dict[str, str]) -> subprocess.CompletedProcess:
+
+def _run_settings_probe(
+    settings_module: str, extra_env: dict[str, str]
+) -> subprocess.CompletedProcess:
     env = {key: value for key, value in os.environ.items() if key not in _STRIPPED_ENV_KEYS}
     env.update(extra_env)
     env["DJANGO_SETTINGS_MODULE"] = settings_module
@@ -51,11 +59,19 @@ def _probe_lines(result: subprocess.CompletedProcess) -> list[str]:
 
 def _prod_env(**overrides: str) -> dict[str, str]:
     env = {
-        "DJANGO_SECRET_KEY": "prod-test-secret-key-0123456789abcdef0123456789",
+        "DJANGO_SECRET_KEY": GOOD_SECRET,
+        "ADMIN_TOKEN": GOOD_ADMIN_TOKEN,
         "DJANGO_ALLOWED_HOSTS": "api.example.test,127.0.0.1",
     }
     env.update(overrides)
     return env
+
+
+def _env_example_value(key: str) -> str:
+    for line in (BASE_DIR / ".env.example").read_text(encoding="utf-8").splitlines():
+        if line.startswith(f"{key}="):
+            return line.split("=", 1)[1].strip()
+    raise AssertionError(f"{key} missing from .env.example")
 
 
 # --- build_databases unit tests ---------------------------------------------
@@ -146,16 +162,37 @@ def test_build_databases_sqlite_ignores_replica_env() -> None:
 
 
 # --- Environment modules ----------------------------------------------------
-def test_local_settings_are_single_db_even_with_replica_env() -> None:
+def test_local_settings_fail_fast_without_explicit_dev_opt_in() -> None:
+    result = _run_settings_probe("config.settings.local", {})
+    assert result.returncode != 0
+    assert "DJANGO_SECRET_KEY" in result.stderr
+    assert "ALLOW_INSECURE_DEV" in result.stderr
+
+
+def test_local_settings_with_explicit_opt_in_are_single_db_and_ignore_replica_env() -> None:
     lines = _probe_lines(
         _run_settings_probe(
-            "config.settings.local", {"POSTGRES_REPLICA_HOST": "postgres-replica"}
+            "config.settings.local",
+            {"ALLOW_INSECURE_DEV": "true", "POSTGRES_REPLICA_HOST": "postgres-replica"},
         )
     )
     assert lines[0] == "['default']"
     assert lines[1] == "[]"
     assert lines[2] == "True"
     assert lines[3] == "True"
+
+
+def test_local_settings_with_explicit_secret_stay_secure() -> None:
+    lines = _probe_lines(
+        _run_settings_probe(
+            "config.settings.local",
+            {"DJANGO_SECRET_KEY": GOOD_SECRET, "POSTGRES_REPLICA_HOST": "postgres-replica"},
+        )
+    )
+    assert lines[0] == "['default']"
+    assert lines[1] == "[]"
+    assert lines[2] == "True"
+    assert lines[3] == "False"
 
 
 def test_test_settings_are_single_db() -> None:
@@ -202,25 +239,95 @@ def test_production_ignores_allow_insecure_dev_env() -> None:
 
 def test_production_fails_fast_without_secret_key() -> None:
     result = _run_settings_probe(
-        "config.settings.production", {"DJANGO_ALLOWED_HOSTS": "api.example.test"}
+        "config.settings.production",
+        {"ADMIN_TOKEN": GOOD_ADMIN_TOKEN, "DJANGO_ALLOWED_HOSTS": "api.example.test"},
     )
     assert result.returncode != 0
     assert "DJANGO_SECRET_KEY" in result.stderr
 
 
-def test_production_rejects_placeholder_secret_key() -> None:
+def test_production_rejects_placeholder_secret_keys() -> None:
+    placeholders = (
+        "CHANGE-ME-django-secret-key-openssl-rand-hex-32",
+        "change-me-django-secret-key-openssl-rand-hex-32",  # case-insensitive
+        "dev-only-insecure-key-change-me-local-0123456789",
+    )
+    for placeholder in placeholders:
+        result = _run_settings_probe(
+            "config.settings.production",
+            _prod_env(DJANGO_SECRET_KEY=placeholder),
+        )
+        assert result.returncode != 0, placeholder
+        assert "DJANGO_SECRET_KEY" in result.stderr
+        assert "rejected" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["changeme", "dev-only", "example", "placeholder", "insecure", "todo"],
+)
+def test_production_rejects_marker_words_in_secret_key(marker: str) -> None:
     result = _run_settings_probe(
         "config.settings.production",
-        _prod_env(DJANGO_SECRET_KEY="CHANGE-ME-django-secret-key-openssl-rand-hex-32"),
+        _prod_env(DJANGO_SECRET_KEY=f"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-{marker}-bb"),
     )
     assert result.returncode != 0
-    assert "placeholders are rejected" in result.stderr
+    assert "DJANGO_SECRET_KEY" in result.stderr
+
+
+def test_production_rejects_short_secret_key() -> None:
+    result = _run_settings_probe(
+        "config.settings.production", _prod_env(DJANGO_SECRET_KEY="short-secret-key")
+    )
+    assert result.returncode != 0
+    assert "DJANGO_SECRET_KEY" in result.stderr
+
+
+def test_production_rejects_demo_values_from_env_example() -> None:
+    demo_secret = _env_example_value("DJANGO_SECRET_KEY")
+    demo_admin = _env_example_value("ADMIN_TOKEN")
+    secret_result = _run_settings_probe(
+        "config.settings.production", _prod_env(DJANGO_SECRET_KEY=demo_secret)
+    )
+    assert secret_result.returncode != 0
+    assert "DJANGO_SECRET_KEY" in secret_result.stderr
+
+    admin_result = _run_settings_probe(
+        "config.settings.production", _prod_env(ADMIN_TOKEN=demo_admin)
+    )
+    assert admin_result.returncode != 0
+    assert "ADMIN_TOKEN" in admin_result.stderr
+
+
+def test_production_requires_admin_token() -> None:
+    missing = _run_settings_probe(
+        "config.settings.production",
+        {
+            "DJANGO_SECRET_KEY": GOOD_SECRET,
+            "DJANGO_ALLOWED_HOSTS": "api.example.test",
+        },
+    )
+    assert missing.returncode != 0
+    assert "ADMIN_TOKEN" in missing.stderr
+
+    short = _run_settings_probe(
+        "config.settings.production", _prod_env(ADMIN_TOKEN="short-token")
+    )
+    assert short.returncode != 0
+    assert "ADMIN_TOKEN" in short.stderr
+
+    placeholder = _run_settings_probe(
+        "config.settings.production",
+        _prod_env(ADMIN_TOKEN="CHANGE-ME-admin-token-openssl-rand-hex-24"),
+    )
+    assert placeholder.returncode != 0
+    assert "ADMIN_TOKEN" in placeholder.stderr
 
 
 def test_production_fails_fast_without_allowed_hosts() -> None:
     result = _run_settings_probe(
         "config.settings.production",
-        {"DJANGO_SECRET_KEY": "prod-test-secret-key-0123456789abcdef0123456789"},
+        {"DJANGO_SECRET_KEY": GOOD_SECRET, "ADMIN_TOKEN": GOOD_ADMIN_TOKEN},
     )
     assert result.returncode != 0
     assert "DJANGO_ALLOWED_HOSTS" in result.stderr

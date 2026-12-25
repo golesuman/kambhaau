@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import tempfile
 import uuid
 from typing import Any
 
@@ -31,7 +30,7 @@ from api.serializers import (
     ShopCreateSerializer,
     ShopOutSerializer,
 )
-from catalog.models import CanonicalProduct, Shop, ShopPrice
+from catalog.models import CanonicalProduct, Shop, ShopPrice, User
 from services.ingest import ConfirmResolution, confirm_job, run_now
 from services.job_store import InputType, create_job, get_job
 from services.optimizer import (
@@ -138,12 +137,17 @@ class RegisterShopView(APIView):
         serializer = ShopCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        owner_id = data.get("owner_id")
+        if owner_id is not None and not (
+            User.objects.using("default").filter(pk=owner_id).exists()
+        ):
+            raise DRFValidationError({"owner_id": "owner not found"})
         shop = Shop.objects.register(
             name=data["name"],
             ward_or_area=data.get("ward_or_area"),
             lat=data["lat"],
             lng=data["lng"],
-            owner_id=data.get("owner_id"),
+            owner_id=owner_id,
         )
         return Response(
             ShopOutSerializer(shop).data, status=status.HTTP_201_CREATED
@@ -179,19 +183,26 @@ class OptimizeBasketView(APIView):
                 product_ids=product_ids, shop_ids=[shop.id for shop in shops]
             ).execute_or_fallback()
         )
-        route = (
-            OSRMRouter().route
-            if settings.ROUTING_PROVIDER == "osrm"
-            else fallback_route
-        )
-        result = optimize_basket(
-            payload,
-            shops,
-            {str(product.id): product for product in products},
-            prices,
-            route,
-            staleness_days=settings.STALENESS_DAYS,
-        )
+        products_by_id = {str(product.id): product for product in products}
+        if settings.ROUTING_PROVIDER == "osrm":
+            with OSRMRouter() as router:
+                result = optimize_basket(
+                    payload,
+                    shops,
+                    products_by_id,
+                    prices,
+                    router.route,
+                    staleness_days=settings.STALENESS_DAYS,
+                )
+        else:
+            result = optimize_basket(
+                payload,
+                shops,
+                products_by_id,
+                prices,
+                fallback_route,
+                staleness_days=settings.STALENESS_DAYS,
+            )
         return Response(BasketOptimizeResponseSerializer(result).data)
 
 
@@ -211,8 +222,35 @@ class ManualPricesView(APIView):
             }
             for entry in serializer.validated_data
         ]
+        self._validate_references(entries)
         ids = ShopPrice.objects.bulk_upsert_with_history(entries)
         return Response({"updated": len(ids), "price_ids": ids})
+
+    @staticmethod
+    def _validate_references(entries: list[dict[str, Any]]) -> None:
+        """Field-level 422s for unknown shops/products (primary reads, no SQL leak)."""
+        shop_ids = {entry["shop_id"] for entry in entries}
+        product_ids = {entry["product_id"] for entry in entries}
+        existing_shops = set(
+            Shop.objects.using("default")
+            .filter(pk__in=shop_ids)
+            .values_list("pk", flat=True)
+        )
+        existing_products = set(
+            CanonicalProduct.objects.using("default")
+            .filter(pk__in=product_ids)
+            .values_list("pk", flat=True)
+        )
+        errors: list[dict[str, str]] = []
+        for entry in entries:
+            entry_errors: dict[str, str] = {}
+            if entry["shop_id"] not in existing_shops:
+                entry_errors["shop_id"] = "shop not found"
+            if entry["product_id"] not in existing_products:
+                entry_errors["product_id"] = "product not found"
+            errors.append(entry_errors)
+        if any(errors):
+            raise DRFValidationError(errors)
 
 
 def _read_upload(upload: Any, allowed: frozenset[str]) -> bytes:
@@ -230,10 +268,13 @@ def _read_upload(upload: Any, allowed: frozenset[str]) -> bytes:
     return payload
 
 
-def _write_temp_file(payload: bytes) -> str:
-    with tempfile.NamedTemporaryFile(prefix="kambhaau-", delete=False) as handle:
-        handle.write(payload)
-        return handle.name
+def _existing_shop_id(form_data: dict[str, Any]) -> str | None:
+    shop_id = _uuid_str(form_data.get("shop_id"))
+    if shop_id is None:
+        return None
+    if not Shop.objects.using("default").filter(pk=shop_id).exists():
+        raise DRFValidationError({"shop_id": "shop not found"})
+    return shop_id
 
 
 def _accept_upload(
@@ -247,15 +288,12 @@ def _accept_upload(
     if upload is None:
         raise DRFValidationError({"file": "No file was submitted."})
     payload = _read_upload(upload, allowed)
-    job = create_job(
-        input_type=input_type,
-        raw_payload=payload,
-        shop_id=shop_id,
-        temp_path=_write_temp_file(payload),
-    )
-    run_now(job.job_id)
+    # The job is DB-backed (visible to any worker). Raw bytes stay in this
+    # request only: they are never persisted and no temp file is written.
+    job = create_job(input_type=input_type, shop_id=shop_id)
+    run_now(job.id, payload)
     return Response(
-        {"job_id": job.job_id, "status": "pending"},
+        {"job_id": str(job.id), "status": "pending"},
         status=status.HTTP_202_ACCEPTED,
     )
 
@@ -269,7 +307,7 @@ class IngestVoiceView(APIView):
         return _accept_upload(
             request,
             input_type="voice",
-            shop_id=_uuid_str(form.validated_data.get("shop_id")),
+            shop_id=_existing_shop_id(form.validated_data),
             allowed=settings.ALLOWED_AUDIO_TYPES,
         )
 
@@ -283,7 +321,7 @@ class IngestImageView(APIView):
         return _accept_upload(
             request,
             input_type=form.validated_data["input_type"],
-            shop_id=_uuid_str(form.validated_data.get("shop_id")),
+            shop_id=_existing_shop_id(form.validated_data),
             allowed=settings.ALLOWED_IMAGE_TYPES,
         )
 
@@ -310,12 +348,9 @@ class ConfirmIngestJobView(APIView):
             for entry in serializer.validated_data.get("resolutions", [])
         ]
         try:
-            confirm_job(job_id, resolutions)
+            job = confirm_job(job_id, resolutions)
         except KeyError as exc:
             raise NotFound("job not found") from exc
         except ValueError as exc:
             raise UnprocessableEntity(str(exc)) from exc
-        job = get_job(job_id)
-        if job is None:
-            raise NotFound("job not found")
         return Response(IngestJobSerializer(job).data)
