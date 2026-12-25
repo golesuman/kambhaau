@@ -22,3 +22,7 @@ staticfiles/
 htmlcov/
 coverage/
 *.lcov
+
+# Load-test artifacts (generated k6 summaries, logs, temp compose env)
+.env.perf
+perf/results/

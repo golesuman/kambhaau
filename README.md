@@ -475,9 +475,12 @@ Compose stack. Nothing was pushed, hosted, or SSHed.
 - No payments, POS, tax invoices, or IRD/CBMS scope.
 - Meilisearch and Redis GEO are opt-in derived read indexes (defaults off);
   Meilisearch readiness is probed lazily per worker process. Measurements are in
-  `docs/architecture.md`.
+  `docs/architecture.md` (ported optimizations) and `docs/performance.md`
+  (scaled Docker Compose + streaming-replica k6 run: ~496 RPS max sustainable
+  step, p95 211 ms, 0 errors).
 - Auth is the MVP `X-Admin-Token` operator gate plus the demo submitter; real
   phone/OTP auth is future work.
 
 More: [`docs/api-contract.md`](docs/api-contract.md) ·
-[`docs/architecture.md`](docs/architecture.md) · [`docs/deployment.md`](docs/deployment.md)
+[`docs/architecture.md`](docs/architecture.md) · [`docs/deployment.md`](docs/deployment.md) ·
+[`docs/performance.md`](docs/performance.md)
