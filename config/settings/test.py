@@ -32,6 +32,7 @@ ADMIN_TOKEN = ""
 STALENESS_DAYS = 14
 DEFAULT_RADIUS_KM = 3.0
 MAX_UPLOAD_BYTES = 10_000_000
+MAX_REQUEST_BODY_BYTES = MAX_UPLOAD_BYTES + 65_536
 ALLOWED_AUDIO_TYPES = frozenset(
     {"audio/webm", "audio/mp4", "audio/ogg", "audio/mpeg", "audio/wav"}
 )

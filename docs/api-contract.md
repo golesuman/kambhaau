@@ -40,7 +40,7 @@ Environment variables and settings modules are documented in the README and
 | 404 | `not_found` | unknown route, unknown job |
 | 405 | `method_not_allowed` | wrong HTTP method |
 | 409 | `conflict` | reserved |
-| 413 | `payload_too_large` | upload exceeds `MAX_UPLOAD_BYTES`, or the request body exceeds Django's `DATA_UPLOAD_MAX_MEMORY_SIZE` |
+| 413 | `payload_too_large` | `Content-Length` exceeds `MAX_REQUEST_BODY_BYTES` (rejected before parsing by `PayloadTooLargeMiddleware`), upload exceeds `MAX_UPLOAD_BYTES` (in-view), or a body without `Content-Length` exceeds Django's `DATA_UPLOAD_MAX_MEMORY_SIZE` (`handler400`) |
 | 415 | `unsupported_media_type` | upload MIME not allowed, or unsupported request content type |
 | 422 | `validation_failed` | DRF validation error, malformed JSON, confirm state errors, lat/lng mismatch, unknown FK references (pre-validated with field details or a generic `IntegrityError` message) |
 | 503 | `service_unavailable` | `ADMIN_TOKEN` unset and `ALLOW_INSECURE_DEV=false` |
@@ -202,10 +202,16 @@ appends a `price_history` row. Both happen in one primary transaction.
   `receipt_photo` (default) | `shelf_photo` | `shopping_list_photo`, optional
   `shop_id`; MIME must be in `ALLOWED_IMAGE_TYPES`.
 - Both → `202 {"job_id": string, "status": "pending"}`. Upload checks order:
-  form validation (422) → shop existence (422 when `shop_id` is unknown) → file
-  presence (422) → MIME (415) → size (413). When `ALLOW_INSECURE_DEV=true`,
-  `application/json` and `application/octet-stream` uploads are accepted in
-  addition to the allowlists.
+  early `Content-Length > MAX_REQUEST_BODY_BYTES` gate (413 envelope from
+  middleware, before multipart parsing or upload handlers) → form validation
+  (422) → shop existence (422 when `shop_id` is unknown) → file presence (422)
+  → MIME (415) → per-file size (`MAX_UPLOAD_BYTES`, 413). When
+  `ALLOW_INSECURE_DEV=true`, `application/json` and `application/octet-stream`
+  uploads are accepted in addition to the allowlists. Requests without
+  `Content-Length` (chunked) bypass the header gate; Django's
+  `DATA_UPLOAD_MAX_MEMORY_SIZE` (mapped to 413 by `handler400`) and the in-view
+  size check remain the backstop (chunked multipart bodies may spool to a
+  temporary file before that 413).
 - Jobs are persisted in the `ingestion_jobs` table (multi-worker safe): any
   Gunicorn worker can read or confirm a job created by another. Jobs reference
   an internal demo submitter user (phone `0000000000`, role `shopper`), created
@@ -217,10 +223,11 @@ appends a `price_history` row. Both happen in one primary transaction.
   client-supplied confidence, redacts phone/PAN/card/email-like tokens in
   `raw_name`, `normalized_name` and `brand`, and resolves against the catalog
   using SHA-256 hashed embeddings (cosine ≥ 0.88 auto-matches → `confidence = 1.0`).
-  Raw upload bytes stay in request memory only: they are never written to disk
-  or the database; only the redacted item dicts are stored in
-  `raw_extracted_json`. Any extraction/validation failure yields
-  `status="failed"`, an `error_message`, and an empty item list.
+  Passing upload bodies stay in request memory (`FILE_UPLOAD_MAX_MEMORY_SIZE`
+  equals `MAX_REQUEST_BODY_BYTES`); the app never persists raw bytes, and only
+  the redacted item dicts are stored in `raw_extracted_json`. Any
+  extraction/validation failure yields `status="failed"`, an `error_message`,
+  and an empty item list.
 - Every successful extraction ends in `status="needs_review"` — even when all
   items auto-matched (pre-resolved items have `needs_review=false` and a
   `suggested_product_id`, but prices are not written until confirmation).
@@ -243,14 +250,20 @@ appends a `price_history` row. Both happen in one primary transaction.
     supply shop_id in the confirm request"). On success the job row records the
     resolved `shop_id`.
   - Every item must end resolved (resolution applied or previously suggested);
-    `item_index` out of range → 422; non-positive `price_npr` → 422.
+    `item_index` out of range → 422; non-positive `price_npr` → 422. Every
+    resolved `canonical_product_id` must reference an existing product before
+    any write — unknown ids return 422 with
+    `details: [{"field": "canonical_product_id", "reason": "product not found"}]`
+    and write nothing.
   - **Concurrency-safe once-only commit**: the whole operation is one primary
     transaction that locks the job row (`SELECT ... FOR UPDATE`), re-reads
     `committed_at` on the locked row (returning unchanged if another transaction
     committed), and guards the final job update with `WHERE committed_at IS NULL`
-    requiring exactly one updated row (otherwise it raises and the transaction —
-    prices, history, trust — rolls back). Parallel confirms therefore cannot
-    double-write history or double-bump trust.
+    requiring exactly one updated row. A losing update re-fetches the job: if it
+    is committed (another transaction won), the loser rolls back its duplicate
+    prices/history/trust writes and returns the committed job (200 replay); if
+    the row is uncommitted/missing, it raises and the transaction rolls back.
+    Parallel confirms therefore cannot double-write history or double-bump trust.
   - Inside that transaction: upsert prices + append history + increment submitter
     `trust_score`, and mark the job `status="completed"`, `committed_at=now`,
     `completed_at=now` (with the resolved items persisted). The internal demo
@@ -259,9 +272,11 @@ appends a `price_history` row. Both happen in one primary transaction.
   - `source_type` by input type: `voice` → `merchant_voice`, `receipt_photo` →
     `crowd_receipt`, `shelf_photo` → `merchant_ocr`, `shopping_list_photo` →
     `crowd_manual`.
-  - Retention: `manage.py purge_ingest_jobs [--older-than-days 14]` marks stale
-    `pending`/`processing` jobs as failed and deletes failed/completed jobs older
-    than the window; committed prices/history remain in `shop_prices`/`price_history`.
+  - Retention: `manage.py purge_ingest_jobs [--older-than-days 14]
+    [--needs-review-days 30]` marks stale `pending`/`processing` jobs as failed,
+    deletes failed/completed jobs older than `--older-than-days`, and deletes
+    `needs_review` jobs older than `--needs-review-days`; committed
+    prices/history remain in `shop_prices`/`price_history`.
 
 ## Admin gate (`RequireAdmin`)
 

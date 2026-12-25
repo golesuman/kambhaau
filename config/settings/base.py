@@ -56,6 +56,8 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.security.SecurityMiddleware",
+    # Rejects over-sized bodies from Content-Length before any parser/uploads run.
+    "api.middleware.PayloadTooLargeMiddleware",
     "django.middleware.common.CommonMiddleware",
 ]
 
@@ -213,10 +215,16 @@ if SEARCH_BACKEND not in {"postgres", "meilisearch"}:
 if ROUTING_PROVIDER not in {"haversine", "osrm"}:
     raise ImproperlyConfigured("ROUTING_PROVIDER must be 'haversine' or 'osrm'")
 
-# Keep multipart parsing from tripping Django's generic limits before the
-# explicit MAX_UPLOAD_BYTES check in the ingest view returns a 413 envelope.
-DATA_UPLOAD_MAX_MEMORY_SIZE = MAX_UPLOAD_BYTES + 1_000_000
-FILE_UPLOAD_MAX_MEMORY_SIZE = MAX_UPLOAD_BYTES + 1
+# Request-body gate: PayloadTooLargeMiddleware rejects unsafe requests whose
+# Content-Length exceeds MAX_REQUEST_BODY_BYTES (MAX_UPLOAD_BYTES plus multipart
+# overhead) with a 413 envelope before Django parses the body or touches upload
+# handlers. FILE_UPLOAD_MAX_MEMORY_SIZE equals that cap so any body that passes
+# the gate is kept in memory (never spooled to a temporary file). Requests
+# without Content-Length (chunked) bypass the early gate; Django's
+# DATA_UPLOAD_MAX_MEMORY_SIZE / handler400 cover the oversized-body case there.
+MAX_REQUEST_BODY_BYTES = MAX_UPLOAD_BYTES + 65_536
+DATA_UPLOAD_MAX_MEMORY_SIZE = MAX_REQUEST_BODY_BYTES + 1_000_000
+FILE_UPLOAD_MAX_MEMORY_SIZE = MAX_REQUEST_BODY_BYTES
 
 # --- Logging ----------------------------------------------------------------
 LOGGING = {

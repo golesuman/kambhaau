@@ -244,13 +244,14 @@ commands.
 
 ### Scheduled ingestion-job cleanup
 
-`purge_ingest_jobs` marks stale `pending`/`processing` jobs failed and deletes
-failed/completed jobs older than `--older-than-days` (default 14). Completed
+`purge_ingest_jobs` marks stale `pending`/`processing` jobs failed, deletes
+failed/completed jobs older than `--older-than-days` (default 14), and deletes
+`needs_review` jobs older than `--needs-review-days` (default 30). Completed
 jobs' committed prices remain in `shop_prices`/`price_history`. Run it daily from
 cron (or a systemd timer) as the deploy user:
 
 ```cron
-0 3 * * * cd /opt/kambhaau-django && docker compose exec -T web python manage.py purge_ingest_jobs --older-than-days 14 >> /var/log/kambhaau-purge.log 2>&1
+0 3 * * * cd /opt/kambhaau-django && docker compose exec -T web python manage.py purge_ingest_jobs --older-than-days 14 --needs-review-days 30 >> /var/log/kambhaau-purge.log 2>&1
 ```
 
 The command is idempotent; an immediate re-run reports zeros and writes nothing.

@@ -452,7 +452,7 @@ def test_stale_snapshot_replay_does_not_double_commit(client) -> None:
     assert IngestionJob.objects.get(pk=job_id).committed_at == committed.committed_at
 
 
-def test_guarded_commit_update_rejects_stale_locked_row_and_rolls_back(
+def test_guarded_update_loser_path_returns_committed_job_and_rolls_back(
     client, monkeypatch
 ) -> None:
     rice = make_product("Jeera Masino Rice", aliases=[])
@@ -465,7 +465,7 @@ def test_guarded_commit_update_rejects_stale_locked_row_and_rolls_back(
     stale_snapshot = IngestionJob.objects.get(pk=job_id)
     assert stale_snapshot.committed_at is None
 
-    confirm_job(job_id, [ConfirmResolution(0, str(rice.id))])
+    first = confirm_job(job_id, [ConfirmResolution(0, str(rice.id))])
     assert PriceHistory.objects.count() == 1
     user.refresh_from_db()
     assert user.trust_score == 11
@@ -473,15 +473,18 @@ def test_guarded_commit_update_rejects_stale_locked_row_and_rolls_back(
 
     # Force the locked-row read to return the stale pre-commit snapshot, as a
     # backend without row locks could let a second transaction past the check.
-    # The guarded UPDATE (... WHERE committed_at IS NULL) matches 0 rows and
-    # raises, rolling back this attempt's price/history/trust writes.
+    # The guarded UPDATE (... WHERE committed_at IS NULL) matches 0 rows; the
+    # loser re-fetches the committed row, rolls back its duplicate writes and
+    # returns that committed job unchanged (200 replay).
     monkeypatch.setattr(
         "services.ingest._lock_job_for_confirm",
         lambda write_db, job_uuid: stale_snapshot,
     )
-    with pytest.raises(RuntimeError, match="committed concurrently"):
-        confirm_job(job_id, [ConfirmResolution(0, str(rice.id))])
+    result = confirm_job(job_id, [ConfirmResolution(0, str(rice.id))])
 
+    assert result.pk == first.pk
+    assert result.committed_at == first.committed_at
+    assert result.status == JobStatus.completed.value
     assert PriceHistory.objects.count() == 1
     assert ShopPrice.objects.count() == 1
     price_row.refresh_from_db()
@@ -490,8 +493,84 @@ def test_guarded_commit_update_rejects_stale_locked_row_and_rolls_back(
     assert user.trust_score == 11
     committed = IngestionJob.objects.get(pk=job_id)
     assert committed.status == JobStatus.completed.value
-    assert committed.committed_at is not None
+    assert committed.committed_at == first.committed_at
     assert stale_snapshot.committed_at is None
+
+
+def test_guarded_update_without_committed_row_raises_and_rolls_back(
+    client, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    rice = make_product("Jeera Masino Rice", aliases=[])
+    shop = make_shop("Ingest Shop")
+    job_id, _ = create_job(client, transcript(), shop_id=str(shop.id))
+    real = get_job(job_id)
+    fake_pk = new_uuid()
+    fake_job = SimpleNamespace(
+        pk=fake_pk,
+        committed_at=None,
+        status=JobStatus.needs_review.value,
+        shop_id=real.shop_id,
+        user_id=real.user_id,
+        input_type="voice",
+        raw_extracted_json=[
+            {
+                "raw_name": "Rice",
+                "normalized_name": "Rice",
+                "brand": None,
+                "unit_value": None,
+                "unit_type": None,
+                "qty": 1.0,
+                "price_npr": 10.0,
+                "suggested_product_id": str(rice.id),
+                "similarity": 1.0,
+                "confidence": 1.0,
+                "needs_review": False,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        "services.ingest._lock_job_for_confirm",
+        lambda write_db, job_uuid: fake_job,
+    )
+
+    # Guarded update matches 0 rows and the row is not committed -> raise and
+    # roll back this attempt's price/history/trust writes.
+    with pytest.raises(RuntimeError, match="matched no rows"):
+        confirm_job(str(fake_pk), [])
+
+    assert ShopPrice.objects.count() == 0
+    assert PriceHistory.objects.count() == 0
+    assert get_job(job_id).committed_at is None
+
+
+def test_confirm_unknown_canonical_product_id_returns_422_without_writes(client) -> None:
+    shop = make_shop("Ingest Shop")
+    job_id, _ = create_job(client, transcript(), shop_id=str(shop.id))
+    unknown_product = str(new_uuid())
+
+    response = client.post(
+        _confirm_url(job_id),
+        {
+            "resolutions": [
+                {"item_index": 0, "canonical_product_id": unknown_product}
+            ]
+        },
+        format="json",
+    )
+
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "validation_failed"
+    assert {"field": "canonical_product_id", "reason": "product not found"} in error[
+        "details"
+    ]
+    assert ShopPrice.objects.count() == 0
+    assert PriceHistory.objects.count() == 0
+    job = get_job(job_id)
+    assert job.status == JobStatus.needs_review.value
+    assert job.committed_at is None
 
 
 def test_confirm_requires_shop_id(client) -> None:

@@ -10,7 +10,7 @@ from django.db import IntegrityError, connection
 from django.test.utils import CaptureQueriesContext
 
 from catalog.ids import new_uuid
-from catalog.models import PriceHistory, Shop, ShopPrice
+from catalog.models import IngestionJob, PriceHistory, Shop, ShopPrice
 from services.optimizer import haversine_route_km, money
 from tests.conftest import make_price, make_product, make_shop, make_user
 
@@ -533,6 +533,57 @@ def test_malformed_json_maps_to_422_envelope(client) -> None:
     error = _expect_error_envelope(response.json())
     assert error["code"] == "validation_failed"
     assert error["details"] == [{"field": "body", "reason": "malformed JSON"}]
+
+
+def test_oversized_content_length_is_rejected_before_parsing(
+    client, settings, monkeypatch
+) -> None:
+    settings.MAX_REQUEST_BODY_BYTES = 2048
+    from django.core.files.uploadhandler import TemporaryFileUploadHandler
+    from rest_framework.parsers import MultiPartParser
+
+    def fail_parse(self, *args, **kwargs):
+        raise AssertionError("multipart parsing must not run for oversized bodies")
+
+    def fail_read(self, *args, **kwargs):
+        raise AssertionError("upload handler must not run for oversized bodies")
+
+    def fail_spool(self, *args, **kwargs):
+        raise AssertionError("no upload may spool to a temp file for oversized bodies")
+
+    monkeypatch.setattr(MultiPartParser, "parse", fail_parse)
+    monkeypatch.setattr("api.views._read_upload", fail_read)
+    monkeypatch.setattr(TemporaryFileUploadHandler, "new_file", fail_spool)
+
+    # Multipart ingest request whose Content-Length exceeds the gate.
+    oversized = SimpleUploadedFile(
+        "note.json", b"x" * (settings.MAX_REQUEST_BODY_BYTES + 100), content_type="application/json"
+    )
+    response = client.post(
+        "/api/v1/ingest/voice", {"file": oversized}, format="multipart"
+    )
+    assert response.status_code == 413
+    error = _expect_error_envelope(response.json())
+    assert error == {
+        "code": "payload_too_large",
+        "message": "upload too large",
+        "details": [],
+    }
+    assert IngestionJob.objects.count() == 0
+
+    # The same Content-Length gate applies to JSON endpoints.
+    big_json = json.dumps({"padding": "x" * (settings.MAX_REQUEST_BODY_BYTES + 100)})
+    json_response = client.post(
+        "/api/v1/basket/optimize", data=big_json, content_type="application/json"
+    )
+    assert json_response.status_code == 413
+    assert json_response.json()["error"]["code"] == "payload_too_large"
+
+
+def test_file_upload_memory_threshold_matches_request_body_cap(settings) -> None:
+    assert settings.FILE_UPLOAD_MAX_MEMORY_SIZE == settings.MAX_REQUEST_BODY_BYTES
+    assert settings.DATA_UPLOAD_MAX_MEMORY_SIZE >= settings.MAX_REQUEST_BODY_BYTES
+    assert settings.MAX_REQUEST_BODY_BYTES > settings.MAX_UPLOAD_BYTES
 
 
 def test_oversized_request_body_maps_to_413_envelope(client, settings) -> None:

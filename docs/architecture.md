@@ -6,7 +6,8 @@
 | --- | --- |
 | `config/settings/{base,local,test,production}.py` | settings package; env-driven runtime knobs, fail-closed secrets/admin token validation (locked domain constants live in `services/optimizer.py` and `services/matcher.py`) |
 | `config/routers.py` | `PrimaryReplicaRouter` — production only, installed when a `replica` alias exists |
-| `config/urls.py` | `/health` + `/api/v1/` include; JSON `handler404`/`handler500` |
+| `config/urls.py` | `/health` + `/api/v1/` include; JSON `handler400` (413 for `RequestDataTooBig`)/`handler404`/`handler500` |
+| `api/middleware.py` | `PayloadTooLargeMiddleware`: rejects unsafe requests with `Content-Length > MAX_REQUEST_BODY_BYTES` as 413 before any parser/upload handler runs |
 | `catalog/models.py` | six ORM models mirroring the DDL; managers attached via `objects = ...QuerySet.as_manager()` |
 | `catalog/managers.py` | custom QuerySets: all data fetching, ordering, annotations, read fallback and primary-only writes |
 | `catalog/migrations/0001_initial.py` | portable schema (SQLite + PostgreSQL) |
@@ -14,11 +15,12 @@
 | `catalog/seed_data.py`, `catalog/pilot_seed.json` | deterministic 150-product / 10-shop dataset, stable UUIDv7 cache |
 | `catalog/management/commands/seed_staples.py` | idempotent seed command with `--dry-run` |
 | `catalog/management/commands/rebuild_read_indexes.py` | rebuilds Redis GEO (when `GEO_BACKEND=redis`) and Meilisearch (when `SEARCH_BACKEND=meilisearch`) reading explicitly from the primary; run once by the container entrypoint |
+| `catalog/management/commands/purge_ingest_jobs.py` | retention command: stale pending/processing → failed, deletes failed/completed older than `--older-than-days` (14) and needs_review older than `--needs-review-days` (30) |
 | `services/optimizer.py` | pure landed-cost math, freshness, complete/partial ranking, best 2-stop split; routing injected |
 | `services/search_service.py` | pure `normalize`, `similarity`, `product_score`, `rank_products`; `SearchResponse`/`SearchResult` output shapes |
 | `services/search_cache.py` | thread-safe bounded (512, FIFO) in-process search cache, TTL from settings |
 | `services/matcher.py` | SHA-256 hashed embeddings, cosine similarity, ≥ 0.88 product resolution |
-| `services/privacy.py` | phone/PAN/email/card redaction (raw upload bytes stay in memory and never hit disk) |
+| `services/privacy.py` | phone/PAN/email/card redaction (plain regex helpers; no file handling) |
 | `services/osrm_client.py` | sync OSRM client with timeout + haversine × 2 × 1.35 fallback |
 | `services/geo.py` | sync Redis GEO read-index client (`GEOADD`/`GEOSEARCH`/hash meta), fake-client friendly |
 | `services/meili.py` | sync Meilisearch client + index settings/rebuild; lazy per-process readiness probe (`GET /indexes/{index}`, cached) |
@@ -29,9 +31,12 @@
 | `api/exceptions.py` | error envelope handler, 422 mapping, 404/500 handlers |
 | `api/views.py`, `api/urls.py` | thin sync DRF views for `/api/v1/*` |
 
-Dependency direction: `api` → `catalog.managers` / `catalog.models` / `services`
-(pure domain + clients); `services` → Django `settings` and lazily models for
-evaluation; models/managers never import `api`.
+Dependency direction: `api` → `catalog.managers` / `catalog.models` / `services`;
+`services` → Django `settings` and lazily models for evaluation; models/managers
+never import `api`. Most services are pure domain or client modules; ingestion
+(`services/ingest.py`, `services/job_store.py`) is orchestration that by design
+uses the model managers/querysets directly for its transactional work — there is
+no repository layer anywhere.
 
 ## Django way: managers/querysets own data fetching
 
@@ -87,16 +92,32 @@ the idempotency marker move together.
 
 Ingestion jobs are database rows (`IngestionJob`), not in-process state, so any
 Gunicorn worker can read/confirm a job created by another. Extraction still runs
-inline on the request's in-memory upload bytes: raw bytes are never persisted to
-disk or DB, and only redacted item dicts go into `raw_extracted_json`. Every
+inline on the request's upload bytes: `PayloadTooLargeMiddleware` rejects bodies
+whose `Content-Length` exceeds `MAX_REQUEST_BODY_BYTES` with 413 before parsing,
+`FILE_UPLOAD_MAX_MEMORY_SIZE` equals that cap so passing bodies stay in memory,
+and the app never persists raw bytes (only redacted item dicts go into
+`raw_extracted_json`). Requests without `Content-Length` (chunked) cannot be
+gated from headers; Django's `DATA_UPLOAD_MAX_MEMORY_SIZE` (413 via `handler400`)
+and the in-view `MAX_UPLOAD_BYTES` check remain the backstop and a large chunked
+multipart upload may spool briefly to a temporary file before that 413. Every
 non-failed extraction ends in `needs_review` (auto-matched items are pre-resolved
-but uncommitted); `confirm_job` returns early when `committed_at` is set and is
-otherwise the only place prices are written.
+but uncommitted); `confirm_job` locks the job row inside its transaction and is
+the only place prices are written.
+
+`confirm_job` validates that every resolved `canonical_product_id` exists before
+writing anything (unknown → 422 field detail); its final guarded update must
+touch exactly one row. If a concurrent transaction committed first, the losing
+attempt rolls back its duplicate writes and returns the committed job (replay);
+if the row is uncommitted/missing it raises and rolls back.
 
 Pure domain code stays outside managers: `services/optimizer.py` receives
 evaluated `Shop`/`CanonicalProduct`/`ShopPrice` instances (duck-typed attributes)
 and an injected routing callable; `product_score`/`rank_products` operate on
-model instances.
+model instances. Ingestion orchestration (`services/ingest.py`,
+`services/job_store.py`) is the deliberate exception: it composes model
+managers/querysets (`IngestionJob`, `ShopPrice.bulk_upsert_with_history`,
+`User.bump_trust`) inside its transaction rather than hiding them behind another
+abstraction layer — data access stays in the custom QuerySets.
 
 ## Request flow
 
@@ -206,7 +227,7 @@ Optional backends — why defaults stay on PostgreSQL:
 | `shops.location GEOGRAPHY` only | `lat`/`lng` float columns + Postgres-only `location` synced by trigger | SQLite tests and seed/register portability; trigger keeps PostGIS query fast |
 | `search_tsv` computed column + `search_embedding vector(768)` modeled in SQLAlchemy | Portable Django fields in 0001; Postgres-only columns/indexes added by vendor-guarded 0002 | Django has no native tsvector/pgvector field; SQLite tests must migrate |
 | Async FastAPI + Pydantic + Celery placeholder | Sync DRF + serializers; jobs persisted in `ingestion_jobs` and processed inline | database-backed jobs are visible to every worker without a separate queue |
-| In-memory job dict + temp upload file | `IngestionJob` rows + in-memory request bytes | jobs must survive across Gunicorn workers and restarts; raw bytes never touch disk/DB |
+| In-memory job dict + temp upload file | `IngestionJob` rows + request bytes in memory (Content-Length 413 gate before parsing) | jobs must survive across Gunicorn workers and restarts; raw bytes never persisted by the app |
 | Auto-matched jobs completed immediately (no prices written) | extraction always leaves `needs_review`; `committed_at` marks the one-time confirm commit | fixes the upstream bug while keeping confirm replay idempotent |
 | Pydantic validation returns 422 | DRF validation returns 400 → handler remaps to 422; malformed JSON → 422 `validation_failed` | preserve the contract |
 | `require_admin` dependency reads settings per call | `RequireAdmin` permission reads `django.conf.settings` per call | same fail-closed semantics (503 unset/non-dev, 403 mismatch, dev bypass only when unset+dev) |

@@ -17,7 +17,8 @@ total_landed_cost = sum(price × qty) + round_trip_km × travel_rate
 - **Basket landed-cost optimization** — complete single-mart ranking, partial
   options (max 5, never mixed with complete), best 2-stop split with savings math
 - **Voice/photo ingestion** — deterministic local extractor, PII redaction,
-  raw uploads kept in memory only (never written to disk or DB), 1-tap
+  accepted uploads held in memory (never persisted by the app), over-sized
+  request bodies rejected from Content-Length before parsing, 1-tap
   confirmation with idempotent replay
 - **Optional streaming read replica** — primary/replica router with automatic
   fallback; same-server demo via Compose profile `replica`, or a managed standby
@@ -73,11 +74,14 @@ lowest = ShopPrice.objects.available().for_shops(near_ids).for_products(page_ids
 ShopPrice.objects.bulk_upsert_with_history(entries)
 ```
 
-Services (`services/`) hold only pure domain rules: landed-cost math and routing
-injection (`optimizer`), scoring helpers (`search_service`), deterministic
-matching (`matcher`), PII redaction (`privacy`), inline ingestion (`ingest`),
-plus the optional HTTP/Redis clients (`osrm_client`, `geo`, `meili`). Views are
-thin: validate → call a manager/service → serialize.
+Services (`services/`) are either pure domain modules — landed-cost math and
+routing injection (`optimizer`), scoring helpers (`search_service`),
+deterministic matching (`matcher`), PII redaction (`privacy`) — optional
+HTTP/Redis clients (`osrm_client`, `geo`, `meili`), or ingestion orchestration
+(`ingest`, `job_store`) that by design uses model managers/querysets directly
+for its transactional `IngestionJob`/`ShopPrice`/`User` work (there is no
+repository layer). Views are thin: validate → call a manager/service →
+serialize.
 
 ## Quickstart (uv, no Docker needed)
 
@@ -278,7 +282,8 @@ Compose demo and `.env.production.example` for production placeholders).
 | `ROUTING_PROVIDER` | `haversine` | `haversine` or `osrm` |
 | `OSRM_BASE_URL` / `OSRM_TIMEOUT_SECONDS` | `http://localhost:5000` / `3.0` | OSRM client |
 | `STALENESS_DAYS` / `DEFAULT_RADIUS_KM` | `14` / `3.0` | freshness badge window; search default radius |
-| `MAX_UPLOAD_BYTES` | `10000000` | 413 above this |
+| `MAX_UPLOAD_BYTES` | `10000000` | per-file upload cap; 413 above this (checked in-view after parsing) |
+| `MAX_REQUEST_BODY_BYTES` | `MAX_UPLOAD_BYTES + 65536` | request-body cap enforced by `PayloadTooLargeMiddleware` from `Content-Length` before parsing/upload handlers; 413 envelope. `FILE_UPLOAD_MAX_MEMORY_SIZE` equals this cap so accepted bodies stay in memory |
 | `ALLOWED_AUDIO_TYPES` / `ALLOWED_IMAGE_TYPES` | webm/mp4/ogg/mpeg/wav; jpeg/png/webp/heic | MIME allowlists (415 otherwise) |
 | `GEMINI_API_KEY` / `OPENAI_API_KEY` | empty | optional; never required for startup or tests |
 | `LOG_LEVEL` | `INFO` | root log level |
@@ -442,12 +447,22 @@ Compose stack. Nothing was pushed, hosted, or SSHed.
   can read and confirm a job. Extraction still runs inline in the request process;
   there is no background queue/worker, so a crash mid-request can leave a
   `pending`/`processing` row. Retention is handled by `manage.py purge_ingest_jobs`
-  (default `--older-than-days 14`): it marks stale pending/processing jobs failed
-  and deletes failed/completed jobs older than the window (completed jobs' prices
-  live in `shop_prices`/`price_history`, so they survive). Run it daily from cron,
-  e.g. `0 3 * * * cd /opt/kambhaau-django && docker compose exec -T web python manage.py purge_ingest_jobs --older-than-days 14`.
-  Raw upload bytes are held in memory during the request and are never written to
-  disk or the database; only redacted item dicts are stored in `raw_extracted_json`.
+  (defaults `--older-than-days 14`, `--needs-review-days 30`): it marks stale
+  pending/processing jobs failed, deletes failed/completed jobs older than the
+  first window (completed jobs' prices live in `shop_prices`/`price_history`, so
+  they survive), and deletes `needs_review` jobs older than the second window.
+  Run it daily from cron, e.g.
+  `0 3 * * * cd /opt/kambhaau-django && docker compose exec -T web python manage.py purge_ingest_jobs --older-than-days 14 --needs-review-days 30`.
+  Accepted upload bodies pass through `PayloadTooLargeMiddleware` first: unsafe
+  requests whose `Content-Length` exceeds `MAX_REQUEST_BODY_BYTES` are rejected
+  with the 413 envelope before multipart parsing or upload handlers run.
+  Passing bodies stay in memory (`FILE_UPLOAD_MAX_MEMORY_SIZE` equals the cap),
+  and the app persists only redacted item dicts in `raw_extracted_json` (never
+  raw bytes). Residual: requests without `Content-Length` (chunked transfer
+  encoding) bypass the header gate — they are bounded by Django's
+  `DATA_UPLOAD_MAX_MEMORY_SIZE` (mapped to 413 by `handler400`) and the in-view
+  `MAX_UPLOAD_BYTES` check, and a large chunked multipart body may spool to a
+  temporary file before that 413 (Django removes it after the request).
 - Extraction always leaves non-failed jobs in `needs_review` (auto-matched items are
   pre-resolved but uncommitted). Confirmation commits prices, history and trust in
   one transaction, sets `committed_at`, and is an idempotent no-op on replay — even

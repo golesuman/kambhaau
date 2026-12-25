@@ -31,7 +31,7 @@ from api.serializers import (
     ShopOutSerializer,
 )
 from catalog.models import CanonicalProduct, Shop, ShopPrice, User
-from services.ingest import ConfirmResolution, confirm_job, run_now
+from services.ingest import ConfirmFieldError, ConfirmResolution, confirm_job, run_now
 from services.job_store import InputType, create_job, get_job
 from services.optimizer import (
     BasketItemRequest,
@@ -364,6 +364,10 @@ class ConfirmIngestJobView(APIView):
             job = confirm_job(job_id, resolutions, shop_id=requested_shop_id)
         except KeyError as exc:
             raise NotFound("job not found") from exc
+        except ConfirmFieldError as exc:
+            if exc.field:
+                raise DRFValidationError({exc.field: str(exc)}) from exc
+            raise UnprocessableEntity(str(exc)) from exc
         except ValueError as exc:
             raise UnprocessableEntity(str(exc)) from exc
         return Response(IngestJobSerializer(job).data)

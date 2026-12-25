@@ -34,6 +34,14 @@ _SOURCE_BY_INPUT = {
 }
 
 
+class ConfirmFieldError(ValueError):
+    """Confirm validation error tied to a request field (mapped to 422 detail)."""
+
+    def __init__(self, message: str, *, field: str | None = None) -> None:
+        super().__init__(message)
+        self.field = field
+
+
 @dataclass(frozen=True)
 class ConfirmResolution:
     item_index: int
@@ -216,6 +224,29 @@ def _lock_job_for_confirm(write_db: str, job_uuid: uuid.UUID) -> Any:
     return IngestionJob.objects.using(write_db).select_for_update().get(pk=job_uuid)
 
 
+def _validate_products_exist(items: Sequence[IngestItem], write_db: str) -> None:
+    """Ensure every resolved canonical product exists before any write happens."""
+    from catalog.models import CanonicalProduct
+
+    requested = [str(item.suggested_product_id) for item in items]
+    valid_uuids: list[uuid.UUID] = []
+    for product_id in requested:
+        try:
+            valid_uuids.append(uuid.UUID(product_id))
+        except (ValueError, TypeError, AttributeError):
+            continue
+    known: set[str] = set()
+    if valid_uuids:
+        known = {
+            str(pk)
+            for pk in CanonicalProduct.objects.using(write_db)
+            .filter(pk__in=valid_uuids)
+            .values_list("pk", flat=True)
+        }
+    if any(product_id not in known for product_id in requested):
+        raise ConfirmFieldError("product not found", field="canonical_product_id")
+
+
 def _resolve_confirm_shop_id(job: Any, shop_id: str | None, write_db: str) -> str:
     """Pick the shop for committed prices and validate a payload override.
 
@@ -266,6 +297,7 @@ def confirm_job(
 
     write_db = router.db_for_write(ShopPrice)
     now = timezone.now()
+    loser_job: Any | None = None
     with transaction.atomic(using=write_db):
         try:
             job = _lock_job_for_confirm(write_db, job_uuid)
@@ -292,6 +324,7 @@ def confirm_job(
             raise ValueError("all items need a canonical product before confirmation")
         if any(item.price_npr <= 0 for item in items):
             raise ValueError("all items need a positive price_npr before confirmation")
+        _validate_products_exist(items, write_db)
         effective_shop_id = _resolve_confirm_shop_id(job, shop_id, write_db)
 
         # The internal demo submitter has no real identity; store NULL as it and
@@ -327,11 +360,22 @@ def confirm_job(
             )
         )
         if updated != 1:
-            # Another transaction committed first; raising rolls back this
-            # attempt's prices, history and trust writes.
-            raise RuntimeError(
-                f"job {job.pk} was committed concurrently; confirm rolled back"
+            committed = (
+                IngestionJob.objects.using(write_db).filter(pk=job.pk).first()
             )
+            if committed is not None and committed.committed_at is not None:
+                # Loser of a concurrent confirm: another transaction committed
+                # first. Roll back this attempt's duplicate price/history/trust
+                # writes and return the committed job unchanged (200 replay).
+                transaction.set_rollback(True, using=write_db)
+                loser_job = committed
+            else:
+                raise RuntimeError(
+                    f"job {job.pk} confirm update matched no rows and the job is "
+                    "not committed; rolled back"
+                )
+    if loser_job is not None:
+        return loser_job
     job.refresh_from_db(using=write_db)
     return job
 
