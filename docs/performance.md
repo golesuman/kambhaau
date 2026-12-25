@@ -1,13 +1,13 @@
 # Performance: scaled Compose + streaming replica load test
 
-Measured on **2026-12-25** by running the checked-in harness
-`perf/run-load.sh` against the real stack: four Gunicorn `web` containers
-behind a round-robin Caddy ingress, a PostgreSQL 16 primary with a streaming
-physical standby, and k6 v2.4.0 generating a mixed discovery/basket workload.
-All figures below are from that run (`perf/results/rate-*.json`,
-`perf/results/summary.txt`, archived under `perf/results/full-sweep/`) plus a
-targeted rerun with CPU/memory sampling (`perf/results/stats-*.csv`,
-`perf/results/stats-summary.txt`); nothing is extrapolated.
+Measured on **2026-12-25** by running a local load-test harness against the
+real stack: four Gunicorn `web` containers behind a round-robin Caddy ingress,
+a PostgreSQL 16 primary with a streaming physical standby, and k6 v2.4.0
+generating a mixed discovery/basket workload. The harness (k6 scenario,
+Compose override, CPU/memory sampler, summarisers) was run locally and is
+intentionally not distributed in this repository; raw k6 summaries and stats
+CSVs captured locally are not committed. All figures below are from that run
+plus a targeted rerun with CPU/memory sampling; nothing is extrapolated.
 
 ## Headline
 
@@ -43,8 +43,8 @@ contention, not a container CPU quota or memory pressure.
 | App image | `kambhaau/web:local` built from this commit; Python 3.12, Django 5.2, Gunicorn 23.0.0 (`sync` workers) |
 | Database | `kambhaau/postgres:16-pgvector-postgis` (PostgreSQL 16.16 + PostGIS + pgvector); primary `postgres-primary`, physical standby `postgres-replica` via `pg_basebackup -R`; default `max_connections=100` per node |
 | Cache / search backends | `SEARCH_BACKEND=postgres`, `GEO_BACKEND=postgres` (defaults); Redis 7-alpine runs in the stack but is not on the read path for this run; no Meilisearch; per-worker 15 s in-process search cache (`SEARCH_CACHE_TTL_SECONDS=15`) |
-| Ingress | Caddy 2-alpine, loopback `127.0.0.1:8080` → container `:80`, `perf/Caddyfile` with `reverse_proxy web:8000 { lb_policy round_robin }`, zstd/gzip encode |
-| Web scaling | 4 containers (`--scale web=4`), fixed host ports removed in `docker-compose.perf.yml`; `GUNICORN_WORKERS=3` per container = 12 sync workers total |
+| Ingress | Caddy 2-alpine, loopback `127.0.0.1:8080` → container `:80`, a local Caddyfile with `reverse_proxy web:8000 { lb_policy round_robin }`, zstd/gzip encode |
+| Web scaling | 4 containers (`--scale web=4`), fixed host ports removed in a benchmark Compose override; `GUNICORN_WORKERS=3` per container = 12 sync workers total |
 | DB pools | Per worker and alias: `DB_POOL_SIZE=2`, `DB_MAX_OVERFLOW=1` → at most 3 primary + 3 replica connections per worker, i.e. ≤36 + ≤36 app connections in total. `CONN_MAX_AGE` is forced to `0` when the psycopg pool is enabled (Django's pool rejects persistent connections); `requirements.txt` installs `psycopg[binary,pool]` |
 | Data | `python manage.py seed_staples`: 150 canonical products, 10 shops (`catalog/pilot_seed.json`); migrations run once before the sweep |
 | Compose project | `kambhaau-django-perf` (dedicated; removed with volumes after the run) |
@@ -54,7 +54,7 @@ contention, not a container CPU quota or memory pressure.
 k6 (127.0.0.1:8080)
       │  HTTP
       ▼
-Caddy 2 (round_robin, perf/Caddyfile)
+Caddy 2 (round_robin, local Caddyfile)
       │
       ├── web-1  Gunicorn 3 sync workers ─┐
       ├── web-2  Gunicorn 3 sync workers ─┤  primary pool → postgres-primary (read/write)
@@ -69,7 +69,7 @@ standby was attached.
 
 ## Load profile
 
-`perf/load.js` uses one `constant-arrival-rate` scenario per step
+The k6 workload uses one `constant-arrival-rate` scenario per step
 (target `RATE`, `20s` duration, `gracefulStop: 10s`), preceded by a 5 s warm-up
 at 50 req/s. Request mix (per iteration):
 
@@ -90,8 +90,7 @@ server's own 0% error rate and the per-container request counts.
 
 ## Results
 
-From `python3 perf/summarize.py perf/results/rate-*.json`
-(saved in `perf/results/summary.txt`):
+From the locally captured k6 summary-export JSON files:
 
 | Target req/s | Achieved req/s | Failed % | Dropped iterations | p50 (ms) | p95 (ms) | p99 (ms) | Requests | Verdict |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -103,7 +102,7 @@ From `python3 perf/summarize.py perf/results/rate-*.json`
 | 1250 | 478.1 | 0.00 | 13,829 | 2,007.2 | 4,069.7 | 4,212.3 | 11,167 | saturated plateau |
 | 1500 | 482.4 | 0.00 | 18,678 | 2,695.6 | 4,024.3 | 4,214.2 | 11,323 | saturated plateau |
 
-Criterion used by `perf/summarize.py`: a step is *sustainable* when failed
+Criterion used for classification: a step is *sustainable* when failed
 requests ≤ 0.1% **and** k6 dropped no iterations (it injected the target rate);
 *saturated* when iterations were dropped or failures exceeded 0.1%.
 
@@ -117,7 +116,7 @@ requests ≤ 0.1% **and** k6 dropped no iterations (it injected the target rate)
 
 ### Per-endpoint latency at the max sustainable step (target 500 req/s)
 
-Custom k6 trend metrics recorded in `perf/load.js`, milliseconds:
+Custom k6 trend metrics recorded by the workload, milliseconds:
 
 | Endpoint | p95 | p99 |
 | --- | ---: | ---: |
@@ -146,13 +145,13 @@ than in one SQL path.
 
 ## CPU and memory: measured saturation cause
 
-`perf/stats.sh` was run around each of three steps (250 baseline, 500 knee,
-750 saturated; 20 s each) on the same topology: every ~2 s it samples
+A background shell sampler was run around each of three steps (250 baseline,
+500 knee, 750 saturated; 20 s each) on the same topology: every ~2 s it samples
 `docker stats --no-stream` for all 8 project containers (`web-1..4`,
 `postgres-primary-1`, `postgres-replica-1`, `redis-1`, `caddy-1`), plus
 `/proc/stat`, `/proc/loadavg`, `/proc/meminfo`, top host processes via `ps`,
-and one-time cgroup/HostConfig CPU/memory limits. Raw CSVs and the
-`perf/summarize_stats.py` output are kept under `perf/results/` (gitignored).
+and one-time cgroup/HostConfig CPU/memory limits. Raw CSVs and summariser
+output were captured locally (not committed).
 Docker `stats` CPU% is percent of **one core** (100% = 1 core; 800% = all 8
 logical CPUs on this host).
 
@@ -213,8 +212,8 @@ max) at 750 as requests queued; still negligible.
 ### Are container CPU limits being hit? No
 
 - `docker inspect`: every container has `NanoCpus=0`, `CpuQuota=0`,
-  `CpuPeriod=0`, `Memory=0`, `MemorySwap=0` — `docker-compose.perf.yml` sets no
-  `cpus`/`mem_limit`.
+  `CpuPeriod=0`, `Memory=0`, `MemorySwap=0` — the benchmark Compose override
+  sets no `cpus`/`mem_limit`.
 - cgroup v2: every container has `cpu.max = "max 100000"` (no bandwidth quota),
   `memory.max = "max"` (no memory limit), `cpuset.cpus.effective = 0-7`,
   matching host `nproc = 8`.
@@ -333,50 +332,33 @@ and other host work was visible throughout (e.g. `opencode` ~15%,
   leaks (e.g. Caddy's RSS jump at 750 as requests queued). Plain HTTP on
   loopback; no TLS handshake cost.
 
-## Reproduce
+## Reproduction
 
-```sh
-# Default sweep: 4 web replicas, rates 100..1500 req/s, 20s per step
-./perf/run-load.sh
+The load-test harness is kept out of this repository; methodology (topology, k6
+scenario shape, sampling approach, acceptance criteria) is described here so it
+can be rebuilt. It was operated through a pure-shell orchestration script that:
 
-# Customise (all optional)
-RATES="250 500 750" STEP_DURATION=15 WEB_REPLICAS=4 ./perf/run-load.sh
-KEEP_PERF=1 ./perf/run-load.sh          # keep stack + .env.perf for inspection
+- generated random secrets into a mode-0600 `.env.perf` (not committed) and
+  pointed Compose at loopback ports (Caddy `127.0.0.1:8080`, Postgres 25432,
+  replica 25433, Redis 26379);
+- brought up the stack with a Compose override that removes fixed `web` host
+  ports for `--scale web=4`, sets Gunicorn workers and per-worker DB pool sizes,
+  and runs Caddy on loopback with a plain-HTTP round-robin Caddyfile;
+- waited for the replica to stream and catch up, verified `/health` through
+  Caddy, probed replica-backed reads, ran the 5 s warm-up and the rate sweep,
+  captured k6 summary-export JSON plus optional container/host samples, and tore
+  down the Compose project (`down -v`) and `.env.perf` on exit.
 
-# Targeted steps with container + host CPU/memory sampling every ~2s
-# (writes perf/results/stats-<rate>-{containers,host,limits}.csv + stats-summary.txt)
-COLLECT_STATS=1 RATES="250 500 750" STEP_DURATION=20 ./perf/run-load.sh
+Requirements for a rebuild: Docker daemon, `k6` v2.4.0, `openssl`, `curl`,
+`python3` (stdlib only for the summarisers).
 
-# Re-print summaries from the saved files
-python3 perf/summarize.py perf/results/rate-*.json
-python3 perf/summarize_stats.py perf/results/stats-500 perf/results/stats-750
-```
+### Local-only harness components (not distributed)
 
-Requirements: Docker daemon, `k6` (on `PATH` or `~/.local/bin/k6`, override
-with `K6_BIN`), `openssl`, `curl`, `python3`. The script refuses to start if a
-tool is missing, generates random secrets into a mode-0600 `.env.perf`
-redirecting Compose to loopback ports (Caddy `127.0.0.1:8080`, Postgres
-25432, replica 25433, Redis 26379), waits for the replica to stream and catch
-up, verifies `/health` through Caddy, probes replica-backed reads, runs the
-warm-up and sweep, saves JSON + summary under `perf/results/` (gitignored),
-and tears down the Compose project (`down -v`) plus `.env.perf` on exit. If you
-keep the stack with `KEEP_PERF=1`, tear it down manually:
-
-```sh
-docker compose -p kambhaau-django-perf -f docker-compose.yml \
-  -f docker-compose.perf.yml --env-file .env.perf \
-  --profile replica --profile caddy down -v --remove-orphans
-rm -f .env.perf
-```
-
-Harness files:
-
-| File | Purpose |
+| Component | Purpose |
 | --- | --- |
-| `docker-compose.perf.yml` | Compose override: host ports removed on `web` for scaling, Gunicorn workers and pool sizes, Caddy on `127.0.0.1:8080` with `perf/Caddyfile` |
-| `perf/Caddyfile` | Plain-HTTP round-robin `reverse_proxy web:8000` |
-| `perf/load.js` | k6 mixed workload (`constant-arrival-rate`, per-endpoint Trend metrics) |
-| `perf/run-load.sh` | Pure-shell orchestration: env generation, stack bring-up, replica readiness, sweep, optional `COLLECT_STATS=1` sampling, evidence, teardown |
-| `perf/summarize.py` | Stdlib-only summariser for k6 `--summary-export` JSON (`http_req_failed.value`, dropped iterations, per-endpoint p95/p99) |
-| `perf/stats.sh` | Pure-shell background sampler until SIGTERM: `docker stats --no-stream` for all project containers, `/proc/stat`/loadavg/meminfo, top `ps` processes, cgroup/HostConfig limits |
-| `perf/summarize_stats.py` | Stdlib-only parser for the `stats-*.csv` files: host CPU/load/memory and per-container CPU%/memory/limits |
+| Compose override | Host ports removed on `web` for scaling, Gunicorn workers and DB pool sizes, Caddy on `127.0.0.1:8080` |
+| Benchmark Caddyfile | Plain-HTTP round-robin `reverse_proxy web:8000` |
+| k6 scenario | Mixed discovery/basket workload (`constant-arrival-rate`, per-endpoint Trend metrics) |
+| Orchestration script | Env generation, stack bring-up, replica readiness, sweep, optional CPU/memory sampling, evidence capture, teardown |
+| Summary tooling | Stdlib-only summarisers for k6 `--summary-export` JSON (`http_req_failed`, dropped iterations, per-endpoint p95/p99) and for the sampled CSVs (host CPU/load/memory and per-container CPU%/memory/limits) |
+| Sampler | Background shell loop until SIGTERM: `docker stats --no-stream` for all project containers, `/proc/stat`/loadavg/meminfo, top `ps` processes, cgroup/HostConfig limits |
