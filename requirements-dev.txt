@@ -4,3 +4,5 @@
 -r requirements.txt
 pytest>=8,<9
 pytest-django>=4.9,<5
+# Automated semantic versioning / GitHub Release tooling (CI release workflow).
+python-semantic-release>=9,<10

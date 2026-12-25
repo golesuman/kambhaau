@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository (full history and tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Skip release commits (avoid a self-trigger loop)
+        id: guard
+        run: |
+          set -euo pipefail
+          subject="$(git log -1 --format=%s)"
+          echo "HEAD subject: ${subject}"
+          if printf '%s' "$subject" | grep -q '^chore(release):'; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Latest commit is a release commit; nothing to release."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python 3.12
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        if: steps.guard.outputs.skip != 'true'
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install release tooling (dev requirements incl. python-semantic-release)
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python -r requirements-dev.txt
+
+      - name: Semantic release (version bump, changelog, commit, tag, GitHub Release)
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          # PSR v9 reads GH_TOKEN for the GitHub API (create release) and pushes
+          # the release commit/tag with it; GITHUB_TOKEN is scoped by permissions.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          .venv/bin/semantic-release version
+          .venv/bin/semantic-release publish

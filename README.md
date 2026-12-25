@@ -107,7 +107,8 @@ with an instructive `RuntimeError`. `ALLOW_INSECURE_DEV=true` is the only mode
 that enables the dev `SECRET_KEY` fallback, JSON fake uploads, and tokenless
 admin writes when `ADMIN_TOKEN` is unset. Local settings are never used by
 `config.wsgi`/`config.asgi` or the container image. `requirements.txt` holds
-runtime dependencies only; `requirements-dev.txt` adds pytest tooling.
+runtime dependencies only; `requirements-dev.txt` adds pytest tooling and
+`python-semantic-release` (release automation).
 
 Against a local PostgreSQL with the ops image/extension set, omit
 `DJANGO_DB_ENGINE` (defaults: `POSTGRES_HOST=localhost`, user/db/password
@@ -350,10 +351,77 @@ database; the Compose `kambhaau` superuser has CREATEDB) and installs
 vars, the default `pytest -q` run reports every test in `tests/integration/` as
 skipped with the reason.
 
+## Releases (automated semantic versioning)
+
+Releases use [**python-semantic-release**](https://python-semantic-release.readthedocs.io/)
+(v9, configured under `[tool.semantic_release]` in `pyproject.toml`) — the
+Python-native analogue of `release-it`: it derives the next semver from
+Conventional Commits, bumps `project.version`, regenerates `CHANGELOG.md`,
+commits, tags, and (in CI) publishes a GitHub Release automatically.
+
+**How commits map to versions** (`commit_parser = "conventional"`,
+`major_on_zero = false`, `allow_zero_version = true`, `tag_format = "v{version}"`,
+`branch = main`):
+
+| Commit since last tag | Bump |
+| --- | --- |
+| `fix(scope): …` or `perf(scope): …` | patch (`0.1.0` → `0.1.1`) |
+| `feat(scope): …` | minor (`0.1.0` → `0.2.0`) |
+| `feat!:` / `fix!:` / footer `BREAKING CHANGE: …` | major at ≥1.0; while `0.x` with `major_on_zero = false` it bumps **minor** (`0.1.0` → `0.2.0`), staying 0.x until you deliberately release 1.0 |
+| `chore`, `docs`, `ci`, `test`, `refactor`, `build`, `style` only | no release |
+
+**What `.github/workflows/release.yml` does** (push to `main` or **Actions →
+Release → Run workflow**):
+
+1. Checks out full history and tags (`actions/checkout@v4`, `fetch-depth: 0`)
+   with `permissions: contents: write` and `GH_TOKEN=${{ secrets.GITHUB_TOKEN }}`.
+2. Skips immediately when HEAD is already a `chore(release): …` commit (guard
+   against a self-trigger loop; GitHub also suppresses events raised by
+   `GITHUB_TOKEN`, the guard matters if you swap in a PAT).
+3. Installs dev requirements and runs `semantic-release version` then
+   `semantic-release publish`. `version` computes the next version, rewrites
+   `pyproject.toml`, regenerates `CHANGELOG.md` (full-history `init` mode),
+   commits `chore(release): vX.Y.Z`, creates tag `vX.Y.Z`, pushes commit+tag,
+   and creates the **GitHub Release** for the tag with generated release notes.
+   `publish` is a no-op here (`publish.dist_glob_patterns = []`; no Python
+   distributions are built/uploaded — the release is the source snapshot).
+4. Concurrency group `release` (`cancel-in-progress: false`) keeps releases
+   serialized.
+
+**Initial release:** the project starts at `0.1.0` with no tags. The first run
+sees no previous tag and releases **v0.1.0** (changelog from the existing
+history); later releases bump from that tag.
+
+**Triggering:** merge to `main`, or **Actions → Release → Run workflow**
+(`workflow_dispatch`). **`CHANGELOG.md` is not committed initially** — PSR
+creates it on the first release run (and regenerates the complete changelog
+each release because the workflow fetches all history). `pull_request` runs of
+this workflow do not exist (it runs only on `main` push/dispatch).
+
+**Branch protection note:** the default flow pushes the release commit and tag
+directly to `main` using `GITHUB_TOKEN`. If `main` is protected, either allow
+the Actions bot to bypass the branch-protection rules (or grant the workflow a
+token/app with permission), or switch to a PR-based release flow outside this
+scope. Locally the commits are made with your git identity; in CI the release
+commit author is `github-actions[bot]`.
+
+**Local dry run** (from a clone with an `origin` remote, since PSR resolves the
+remote at config load; use `--print` to avoid any writes):
+
+```sh
+.venv/bin/semantic-release version --print      # next version, e.g. 0.1.0 / 0.2.0
+.venv/bin/semantic-release version --print-tag  # e.g. v0.2.0
+.venv/bin/semantic-release --noop -v version    # shows the would-be release notes/changelog
+```
+
+`semantic-release version --noop` never writes files, commits, tags, pushes, or
+calls GitHub. `GH_TOKEN` is only needed for real pushes/GitHub API calls.
+
 ## Deployment
 
-GitHub Actions (`ci.yml`, `deploy.yml`), `Dockerfile`, `docker-compose.yml`,
-`scripts/deploy.sh`, and the one-time `scripts/server-bootstrap.sh` are included.
+GitHub Actions (`ci.yml`, `release.yml`, `deploy.yml`), `Dockerfile`,
+`docker-compose.yml`, `scripts/deploy.sh`, and the one-time
+`scripts/server-bootstrap.sh` are included.
 See [`docs/deployment.md`](docs/deployment.md) for the full runbook (repo setup,
 SSH deploy key, server bootstrap, `.env`, DNS/Caddy HTTPS, secrets/vars table,
 replica bring-up/promotion, rollback, troubleshooting).
