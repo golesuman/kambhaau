@@ -15,4 +15,5 @@ testpaths = ["tests"]
 addopts = "-q"
 markers = [
     "integration: requires a real PostgreSQL database; set POSTGRES_HOST or INTEGRATION_DB=1 and DJANGO_SETTINGS_MODULE=config.settings.integration (see README)",
+    "replica: PostgreSQL streaming-replica integration test; also requires POSTGRES_REPLICA_HOST (select with -m replica)",
 ]

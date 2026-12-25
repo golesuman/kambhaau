@@ -49,7 +49,8 @@ Other statuses map to `http_error`. DRF raises 400 for validation; the exception
 handler maps DRF `ValidationError` and `ParseError` to **422** with field/reason
 details. Additional `error.details` entries are `{"field", "reason"}` strings;
 list errors are indexed (`"0.shop_id"`). `handler400` maps Django's
-`RequestDataTooBig` to the 413 envelope; other 400s use `bad_request`.
+`RequestDataTooBig` to the 413 envelope; other 400s use `http_error` (the
+status→code map has no 400 entry, matching the original fallback).
 `IntegrityError` escaping view pre-validation maps to a generic 422
 (`Request references an invalid or conflicting record`) with no SQL details.
 
@@ -228,14 +229,29 @@ appends a `price_history` row. Both happen in one primary transaction.
   "qty", "price_npr", "suggested_product_id", "similarity", "confidence",
   "needs_review"}], "error_message"}`; unknown/malformed job id → 404.
 - `POST /api/v1/ingest/jobs/{job_id}/confirm` — admin gate; body
-  `{"resolutions": [{"item_index": int ≥ 0, "canonical_product_id": "uuid"}]}`.
+  `{"resolutions": [{"item_index": int ≥ 0, "canonical_product_id": "uuid"}], "shop_id": "uuid (optional)"}`.
   - **Idempotent replay**: if `committed_at` is already set the job is returned
-    unchanged with zero writes (resolutions in the replay request are ignored).
+    unchanged with zero writes (resolutions/`shop_id` in the replay request are
+    ignored).
   - Otherwise the job must be `needs_review` (else 422); unknown job → 404.
-  - The job must have a `shop_id` (else 422). Every item must end resolved
-    (resolution applied or previously suggested); `item_index` out of range →
-    422; non-positive `price_npr` → 422.
-  - One primary transaction: upsert prices + append history + increment submitter
+  - **Shop resolution**: if the job already references a shop, payload `shop_id`
+    is optional — if supplied it must match the job's shop (a different value is
+    a 422 validation error, "does not match"); if omitted the job's shop is used.
+    If the job has **no** `shop_id` (uploaded without one), payload `shop_id` is
+    required: an unknown shop returns 422 with `details: [{"field": "shop_id",
+    "reason": "shop not found"}]`; omitting it returns 422 ("job has no shop_id;
+    supply shop_id in the confirm request"). On success the job row records the
+    resolved `shop_id`.
+  - Every item must end resolved (resolution applied or previously suggested);
+    `item_index` out of range → 422; non-positive `price_npr` → 422.
+  - **Concurrency-safe once-only commit**: the whole operation is one primary
+    transaction that locks the job row (`SELECT ... FOR UPDATE`), re-reads
+    `committed_at` on the locked row (returning unchanged if another transaction
+    committed), and guards the final job update with `WHERE committed_at IS NULL`
+    requiring exactly one updated row (otherwise it raises and the transaction —
+    prices, history, trust — rolls back). Parallel confirms therefore cannot
+    double-write history or double-bump trust.
+  - Inside that transaction: upsert prices + append history + increment submitter
     `trust_score`, and mark the job `status="completed"`, `committed_at=now`,
     `completed_at=now` (with the resolved items persisted). The internal demo
     submitter (phone `0000000000`) is stored as `submitted_by=NULL` and gets no
@@ -243,6 +259,9 @@ appends a `price_history` row. Both happen in one primary transaction.
   - `source_type` by input type: `voice` → `merchant_voice`, `receipt_photo` →
     `crowd_receipt`, `shelf_photo` → `merchant_ocr`, `shopping_list_photo` →
     `crowd_manual`.
+  - Retention: `manage.py purge_ingest_jobs [--older-than-days 14]` marks stale
+    `pending`/`processing` jobs as failed and deletes failed/completed jobs older
+    than the window; committed prices/history remain in `shop_prices`/`price_history`.
 
 ## Admin gate (`RequireAdmin`)
 

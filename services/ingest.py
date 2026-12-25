@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -208,66 +209,129 @@ def process_job(job_id: str, payload: bytes) -> Any:
     return job
 
 
-def confirm_job(job_id: str, resolutions: Sequence[ConfirmResolution]) -> Any:
-    """Commit confirmed/edited items once: prices, history and trust atomically."""
+def _lock_job_for_confirm(write_db: str, job_uuid: uuid.UUID) -> Any:
+    """Fetch the job row FOR UPDATE on the write DB (single seam for tests)."""
+    from catalog.models import IngestionJob
+
+    return IngestionJob.objects.using(write_db).select_for_update().get(pk=job_uuid)
+
+
+def _resolve_confirm_shop_id(job: Any, shop_id: str | None, write_db: str) -> str:
+    """Pick the shop for committed prices and validate a payload override.
+
+    - job has a shop: payload ``shop_id`` is optional; it must match (ignored
+      when equal) or the request is rejected as a conflict.
+    - job has no shop: payload ``shop_id`` is required and must exist.
+    """
+    from catalog.models import Shop
+
+    job_shop_id = job.shop_id
+    if shop_id is not None:
+        if job_shop_id is not None and str(job_shop_id) != str(shop_id):
+            raise ValueError("shop_id does not match the job's shop_id")
+        if job_shop_id is None:
+            if not Shop.objects.using(write_db).filter(pk=shop_id).exists():
+                raise ValueError("shop_id does not reference an existing shop")
+            return str(shop_id)
+    if job_shop_id is None:
+        raise ValueError("job has no shop_id; supply shop_id in the confirm request")
+    return str(job_shop_id)
+
+
+def confirm_job(
+    job_id: str,
+    resolutions: Sequence[ConfirmResolution],
+    *,
+    shop_id: str | None = None,
+) -> Any:
+    """Commit confirmed/edited items once: prices, history and trust atomically.
+
+    The whole operation runs in one transaction on the write DB with the job row
+    locked (``SELECT ... FOR UPDATE``) and re-checked for ``committed_at``. The
+    final job update is guarded by ``committed_at IS NULL`` and must touch exactly
+    one row. Two concurrent confirms therefore cannot both commit: on PostgreSQL
+    the second waits on the row lock and then sees ``committed_at``; on backends
+    without row locks the guarded update matches zero rows, raises, and rolls
+    back the price/history/trust writes from that attempt.
+    """
     from django.db import router, transaction
     from django.utils import timezone
 
     from catalog.models import IngestionJob, ShopPrice, User
 
-    job = get_job(job_id)
-    if job is None:
-        raise KeyError(job_id)
-    if job.committed_at is not None:
-        return job  # idempotent replay: already committed, zero writes
-    if job.status != JobStatus.needs_review.value:
-        raise ValueError(
-            f"job must be in needs_review state to confirm (is {job.status})"
-        )
-    items = items_from_job(job)
-    if not items:
-        raise ValueError("job has no items to confirm")
-    for resolution in resolutions:
-        if not 0 <= resolution.item_index < len(items):
-            raise ValueError(f"item_index {resolution.item_index} is out of range")
-        item = items[resolution.item_index]
-        item.suggested_product_id = resolution.canonical_product_id
-        item.needs_review = False
-    if any(item.needs_review for item in items):
-        raise ValueError("all items need a canonical product before confirmation")
-    if any(item.price_npr <= 0 for item in items):
-        raise ValueError("all items need a positive price_npr before confirmation")
-    if not job.shop_id:
-        raise ValueError("job has no shop_id; cannot commit prices")
+    try:
+        job_uuid = uuid.UUID(str(job_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise KeyError(job_id) from exc
 
-    # The internal demo submitter has no real identity; store NULL as submitted_by
-    # and skip its trust bump. Real users get the FK and the trust bump.
-    demo_user = get_demo_user()
-    submitted_by = None if str(job.user_id) == str(demo_user.id) else str(job.user_id)
-    entries = [
-        {
-            "shop_id": str(job.shop_id),
-            "product_id": str(item.suggested_product_id),
-            "price_npr": item.price_npr,
-            "source_type": _SOURCE_BY_INPUT.get(job.input_type, "crowd_manual"),
-            "submitted_by": submitted_by,
-            "confidence_score": item.confidence,
-        }
-        for item in items
-    ]
     write_db = router.db_for_write(ShopPrice)
     now = timezone.now()
     with transaction.atomic(using=write_db):
+        try:
+            job = _lock_job_for_confirm(write_db, job_uuid)
+        except IngestionJob.DoesNotExist as exc:
+            raise KeyError(job_id) from exc
+        if job.committed_at is not None:
+            # Idempotent replay (sequential, or after waiting on the row lock):
+            # zero writes, return the committed row unchanged.
+            return job
+        if job.status != JobStatus.needs_review.value:
+            raise ValueError(
+                f"job must be in needs_review state to confirm (is {job.status})"
+            )
+        items = items_from_job(job)
+        if not items:
+            raise ValueError("job has no items to confirm")
+        for resolution in resolutions:
+            if not 0 <= resolution.item_index < len(items):
+                raise ValueError(f"item_index {resolution.item_index} is out of range")
+            item = items[resolution.item_index]
+            item.suggested_product_id = resolution.canonical_product_id
+            item.needs_review = False
+        if any(item.needs_review for item in items):
+            raise ValueError("all items need a canonical product before confirmation")
+        if any(item.price_npr <= 0 for item in items):
+            raise ValueError("all items need a positive price_npr before confirmation")
+        effective_shop_id = _resolve_confirm_shop_id(job, shop_id, write_db)
+
+        # The internal demo submitter has no real identity; store NULL as it and
+        # skip its trust bump. Real users get the FK and the trust bump.
+        demo_user = get_demo_user()
+        submitted_by = (
+            None if str(job.user_id) == str(demo_user.id) else str(job.user_id)
+        )
+        entries = [
+            {
+                "shop_id": effective_shop_id,
+                "product_id": str(item.suggested_product_id),
+                "price_npr": item.price_npr,
+                "source_type": _SOURCE_BY_INPUT.get(job.input_type, "crowd_manual"),
+                "submitted_by": submitted_by,
+                "confidence_score": item.confidence,
+            }
+            for item in items
+        ]
         ShopPrice.objects.bulk_upsert_with_history(entries)
         if submitted_by is not None:
             User.objects.bump_trust(submitted_by)
-        IngestionJob.objects.using(write_db).filter(pk=job.pk).update(
-            raw_extracted_json=items_to_json(items),
-            status=JobStatus.completed.value,
-            error_message=None,
-            committed_at=now,
-            completed_at=now,
+        updated = (
+            IngestionJob.objects.using(write_db)
+            .filter(pk=job.pk, committed_at__isnull=True)
+            .update(
+                raw_extracted_json=items_to_json(items),
+                status=JobStatus.completed.value,
+                error_message=None,
+                committed_at=now,
+                completed_at=now,
+                shop_id=effective_shop_id,
+            )
         )
+        if updated != 1:
+            # Another transaction committed first; raising rolls back this
+            # attempt's prices, history and trust writes.
+            raise RuntimeError(
+                f"job {job.pk} was committed concurrently; confirm rolled back"
+            )
     job.refresh_from_db(using=write_db)
     return job
 

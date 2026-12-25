@@ -28,6 +28,7 @@ _REPLICA_REASON = replica_skip_reason()
 
 pytestmark = [
     pytest.mark.integration,
+    pytest.mark.replica,
     pytest.mark.django_db(transaction=True),
     pytest.mark.skipif(
         _INTEGRATION_REASON is not None, reason=_INTEGRATION_REASON or ""

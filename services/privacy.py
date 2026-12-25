@@ -1,12 +1,12 @@
-"""PII/PAN redaction and immediate raw upload deletion."""
+"""PII/PAN redaction for extracted text.
+
+Raw upload bytes are processed in memory by the inline extractor and are never
+written to disk or the database, so there is no temp upload file to purge.
+"""
 
 from __future__ import annotations
 
-import logging
 import re
-from pathlib import Path
-
-logger = logging.getLogger(__name__)
 
 _PHONE = re.compile(r"(?:\+?977[-\s]?)?9[0-9]{9}")
 _PAN = re.compile(r"\b[0-9]{9}\b")
@@ -20,11 +20,3 @@ def redact_pii(text: str) -> str:
     cleaned = _CARD.sub("[NUMBER_REDACTED]", cleaned)
     cleaned = _PHONE.sub("[PHONE_REDACTED]", cleaned)
     return _PAN.sub("[PAN_REDACTED]", cleaned)
-
-
-def purge_upload(path: str | Path) -> None:
-    """Delete a raw voice/image file as soon as extraction has finished."""
-    try:
-        Path(path).unlink(missing_ok=True)
-    except OSError:
-        logger.warning("could not purge raw upload %s", path, exc_info=True)

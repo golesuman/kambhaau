@@ -316,3 +316,6 @@ class ConfirmResolutionSerializer(serializers.Serializer):
 
 class ConfirmRequestSerializer(serializers.Serializer):
     resolutions = ConfirmResolutionSerializer(many=True, required=False, default=list)
+    # Optional when the job already references a shop; required to commit a job
+    # that was uploaded without shop_id (and must then match an existing shop).
+    shop_id = serializers.UUIDField(required=False, allow_null=True)

@@ -141,6 +141,15 @@ secrets/variables there if you prefer. Values are never printed by the workflow.
 writes `SERVER_KNOWN_HOSTS` to `~/.ssh/known_hosts` and enforces
 `StrictHostKeyChecking=yes`.
 
+Gates and residual notes:
+
+- `deploy.yml` runs on every push to `main`. Protect `main` in GitHub (require
+  pull-request review and the CI check, disallow force-pushes) so unreviewed
+  commits cannot trigger production deploys — the workflow itself does not enforce
+  branch protection.
+- `ops/postgres/Dockerfile` builds `pg_uuidv7` from source pinned to tag `v1.8.0`
+  (not a checksum). Pin/verify a digest if your supply-chain policy requires it.
+
 ### Capturing and verifying `SERVER_KNOWN_HOSTS` out-of-band
 
 1. Obtain the server's public host key(s) and fingerprint through a trusted
@@ -232,6 +241,19 @@ PostgreSQL-only paths and the streaming replica; see the README section
 "PostgreSQL integration tests (opt-in, not run by default)" for the env vars and
 commands.
 
+### Scheduled ingestion-job cleanup
+
+`purge_ingest_jobs` marks stale `pending`/`processing` jobs failed and deletes
+failed/completed jobs older than `--older-than-days` (default 14). Completed
+jobs' committed prices remain in `shop_prices`/`price_history`. Run it daily from
+cron (or a systemd timer) as the deploy user:
+
+```cron
+0 3 * * * cd /opt/kambhaau-django && docker compose exec -T web python manage.py purge_ingest_jobs --older-than-days 14 >> /var/log/kambhaau-purge.log 2>&1
+```
+
+The command is idempotent; an immediate re-run reports zeros and writes nothing.
+
 ## 9. Rollback
 
 - Application rollback (preferred for this repo's workflow): revert the bad
@@ -291,6 +313,15 @@ On startup `ops/postgres/replica-entrypoint.sh` waits for the primary, writes a
 0600 `PGPASSFILE`, runs `pg_basebackup -h postgres-primary -U replicator -D $PGDATA
 -Fp -Xs -P -R` only when `$PGDATA/PG_VERSION` is absent, and then starts
 PostgreSQL (`hot_standby=on`). Restarts reuse the existing data directory.
+
+Replication is **asynchronous** (no `synchronous_standby_names` on the primary),
+so writes never wait on the standby and discovery reads may lag briefly. To make
+commits wait for standby acknowledgement set `synchronous_standby_names = '*'`
+(or a named standby) and `synchronous_commit = 'on'`/`'remote_apply'` on the
+primary — at the cost of writes blocking/failing when the synchronous standby is
+disconnected. No physical replication slot is created, so a long standby outage
+can recycle the WAL the standby still needs; in that case remove the replica
+volume and start it again for a fresh base backup (see troubleshooting).
 
 **Existing primary volume without the replication role?** Init scripts do not
 re-run. Run once as the superuser and reload:
@@ -358,7 +389,8 @@ and redeploy — the app stops routing reads to the standby.
 | `WARNING: no streaming replica reported` after deploy | replica still booting or `pg_basebackup` failed: `docker compose --profile replica logs postgres-replica`; confirm env has `ENABLE_REPLICA=1` and app env has `POSTGRES_REPLICA_HOST=postgres-replica` |
 | `pg_basebackup: error: connection to server ... FATAL: password authentication failed` | `POSTGRES_REPLICATION_PASSWORD` in the server `.env` differs from the role created on the primary (init script only runs on fresh volumes) or `pg_hba.conf` lacks the `host replication` line |
 | `replication slot` / disk growth | this setup creates **no** replication slots (standby streams without one). If you add slots, monitor `pg_replication_slots` and set `max_slot_wal_keep_size`; a dead slot can pin WAL and fill the disk |
-| Standby stuck, "requested WAL segment ... has already been removed" | replica was offline too long; stop it, remove `postgres_replica_data` volume, start it again to re-run `pg_basebackup` |
+| Standby stuck, "requested WAL segment ... has already been removed" | replica was offline too long and WAL was recycled (no replication slot retains it); stop it, remove `postgres_replica_data` volume, start it again to re-run `pg_basebackup` |
+| Replication lag on discovery reads | expected with asynchronous replication (no `synchronous_standby_names`); check `pg_stat_replication.replay_lag` / `now() - pg_last_xact_replay_timestamp()` on the standby. Read-after-write callers can use `.using("default")`; enabling synchronous replication trades write latency/availability for zero lag |
 | Replica connects as wrong user / database missing | base backup copies roles and databases from the primary; the `POSTGRES_REPLICA_USER`/`PASSWORD` are only for app reads on the promoted/new primary — keep the primary's `POSTGRES_USER` password in sync |
 
 ## 10. Troubleshooting (deploy pipeline)

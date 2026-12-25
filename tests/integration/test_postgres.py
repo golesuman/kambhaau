@@ -1,7 +1,9 @@
-"""Real-PostgreSQL integration tests (schema, search, PostGIS, optimizer, seed).
+"""Real-PostgreSQL integration tests (schema objects, search, PostGIS, optimizer, seed).
 
 Run only with ``POSTGRES_HOST`` (or ``INTEGRATION_DB=1``) and
 ``DJANGO_SETTINGS_MODULE=config.settings.integration``; skipped otherwise.
+This module is primary-only: an autouse fixture disables the replica router so it
+behaves the same whether or not ``POSTGRES_REPLICA_HOST`` is configured.
 """
 
 from __future__ import annotations
@@ -12,7 +14,6 @@ from decimal import Decimal
 import pytest
 from django.core.management import call_command
 from django.db import connection
-from django.db.migrations.recorder import MigrationRecorder
 from django.test.utils import CaptureQueriesContext
 
 from catalog.models import CanonicalProduct, PriceHistory, Shop, ShopPrice
@@ -30,6 +31,12 @@ pytestmark = [
     pytest.mark.skipif(_SKIP_REASON is not None, reason=_SKIP_REASON or ""),
     pytest.mark.django_db,
 ]
+
+
+@pytest.fixture(autouse=True)
+def _force_primary_reads(settings):
+    """Keep this primary-only module independent of replica env/routing."""
+    settings.DATABASE_ROUTERS = []
 
 
 def _product(
@@ -61,14 +68,8 @@ def _shop(name: str, lat: float, lng: float, **kwargs: object) -> Shop:
     )
 
 
-def test_migration_0002_postgres_objects_applied() -> None:
-    applied = {
-        (migration.app, migration.name)
-        for migration in MigrationRecorder(connection).migration_qs
-    }
-    assert ("catalog", "0001_initial") in applied
-    assert ("catalog", "0002_postgres_objects") in applied
-
+def test_postgres_schema_objects_present() -> None:
+    """PostgreSQL-only objects exist: extensions, generated/vector columns, indexes, trigger."""
     with connection.cursor() as cursor:
         cursor.execute("SELECT extname FROM pg_extension")
         extensions = {row[0] for row in cursor.fetchall()}

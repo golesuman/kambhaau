@@ -8,7 +8,8 @@ import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
 
-from catalog.managers import UserQuerySet
+from catalog.ids import new_uuid
+from catalog.managers import ShopPriceQuerySet, UserQuerySet
 from catalog.models import IngestionJob, PriceHistory, ShopPrice, User
 from services.ingest import ConfirmResolution, confirm_job
 from services.job_store import DEMO_USER_PHONE, JobStatus, get_job, items_from_job
@@ -360,6 +361,139 @@ def test_confirm_rejects_wrong_state_and_out_of_range_index(client) -> None:
     assert job.status == JobStatus.needs_review.value
 
 
+def test_confirm_lock_recheck_returns_committed_row_without_writes(
+    client, monkeypatch
+) -> None:
+    rice = make_product("Jeera Masino Rice", aliases=[])
+    shop = make_shop("Ingest Shop")
+    job_id, _ = create_job(client, transcript(), shop_id=str(shop.id))
+    first = client.post(
+        _confirm_url(job_id),
+        {"resolutions": [{"item_index": 0, "canonical_product_id": str(rice.id)}]},
+        format="json",
+    )
+    assert first.status_code == 200
+    committed = get_job(job_id)
+    assert committed.committed_at is not None
+    history_count = PriceHistory.objects.count()
+    price_count = ShopPrice.objects.count()
+
+    writes = {"bulk": 0, "bump": 0}
+    original_bulk = ShopPriceQuerySet.bulk_upsert_with_history
+    original_bump = UserQuerySet.bump_trust
+
+    def spy_bulk(self, entries):
+        writes["bulk"] += 1
+        return original_bulk(self, entries)
+
+    def spy_bump(self, user_id):
+        writes["bump"] += 1
+        return original_bump(self, user_id)
+
+    monkeypatch.setattr(ShopPriceQuerySet, "bulk_upsert_with_history", spy_bulk)
+    monkeypatch.setattr(UserQuerySet, "bump_trust", spy_bump)
+    # Simulate the locked-row fetch in another worker returning the committed row.
+    monkeypatch.setattr(
+        "services.ingest._lock_job_for_confirm",
+        lambda write_db, job_uuid: committed,
+    )
+
+    result = confirm_job(job_id, [ConfirmResolution(0, str(rice.id))])
+
+    assert result.committed_at == committed.committed_at
+    assert writes == {"bulk": 0, "bump": 0}
+    assert PriceHistory.objects.count() == history_count
+    assert ShopPrice.objects.count() == price_count
+
+
+def test_stale_snapshot_replay_does_not_double_commit(client) -> None:
+    rice = make_product("Jeera Masino Rice", aliases=[])
+    shop = make_shop("Ingest Shop")
+    user = make_user("9800000088", role="shopper", trust_score=10)
+    job_id, _ = create_job(client, transcript(), shop_id=str(shop.id))
+    job = get_job(job_id)
+    job.user_id = user.id
+    job.save(update_fields=["user"])
+
+    # A second worker holding a pre-commit snapshot (committed_at is still None).
+    stale_snapshot = IngestionJob.objects.get(pk=job_id)
+    assert stale_snapshot.committed_at is None
+    assert stale_snapshot.status == JobStatus.needs_review.value
+
+    first = client.post(
+        _confirm_url(job_id),
+        {"resolutions": [{"item_index": 0, "canonical_product_id": str(rice.id)}]},
+        format="json",
+    )
+    assert first.status_code == 200
+    committed = IngestionJob.objects.get(pk=job_id)
+    assert committed.committed_at is not None
+    history_count = PriceHistory.objects.count()
+    price_snapshot = {
+        row.id: (row.price_npr, row.source_type, row.shop_id)
+        for row in ShopPrice.objects.all()
+    }
+    user.refresh_from_db()
+    assert user.trust_score == 11
+
+    # Replay from the stale snapshot's perspective: confirm re-reads the locked
+    # row, sees committed_at, and returns unchanged with zero new writes.
+    assert stale_snapshot.committed_at is None
+    replay = confirm_job(job_id, [ConfirmResolution(0, str(rice.id))])
+
+    assert replay.committed_at == committed.committed_at
+    assert PriceHistory.objects.count() == history_count == 1
+    assert {
+        row.id: (row.price_npr, row.source_type, row.shop_id)
+        for row in ShopPrice.objects.all()
+    } == price_snapshot
+    user.refresh_from_db()
+    assert user.trust_score == 11
+    assert IngestionJob.objects.get(pk=job_id).committed_at == committed.committed_at
+
+
+def test_guarded_commit_update_rejects_stale_locked_row_and_rolls_back(
+    client, monkeypatch
+) -> None:
+    rice = make_product("Jeera Masino Rice", aliases=[])
+    shop = make_shop("Ingest Shop")
+    user = make_user("9800000099", role="shopper", trust_score=10)
+    job_id, _ = create_job(client, transcript(), shop_id=str(shop.id))
+    job = get_job(job_id)
+    job.user_id = user.id
+    job.save(update_fields=["user"])
+    stale_snapshot = IngestionJob.objects.get(pk=job_id)
+    assert stale_snapshot.committed_at is None
+
+    confirm_job(job_id, [ConfirmResolution(0, str(rice.id))])
+    assert PriceHistory.objects.count() == 1
+    user.refresh_from_db()
+    assert user.trust_score == 11
+    price_row = ShopPrice.objects.get()
+
+    # Force the locked-row read to return the stale pre-commit snapshot, as a
+    # backend without row locks could let a second transaction past the check.
+    # The guarded UPDATE (... WHERE committed_at IS NULL) matches 0 rows and
+    # raises, rolling back this attempt's price/history/trust writes.
+    monkeypatch.setattr(
+        "services.ingest._lock_job_for_confirm",
+        lambda write_db, job_uuid: stale_snapshot,
+    )
+    with pytest.raises(RuntimeError, match="committed concurrently"):
+        confirm_job(job_id, [ConfirmResolution(0, str(rice.id))])
+
+    assert PriceHistory.objects.count() == 1
+    assert ShopPrice.objects.count() == 1
+    price_row.refresh_from_db()
+    assert price_row.price_npr == ShopPrice.objects.get().price_npr
+    user.refresh_from_db()
+    assert user.trust_score == 11
+    committed = IngestionJob.objects.get(pk=job_id)
+    assert committed.status == JobStatus.completed.value
+    assert committed.committed_at is not None
+    assert stale_snapshot.committed_at is None
+
+
 def test_confirm_requires_shop_id(client) -> None:
     rice = make_product("Jeera Masino Rice", aliases=[])
     response = upload_voice(client, transcript())  # no shop_id submitted
@@ -377,6 +511,90 @@ def test_confirm_requires_shop_id(client) -> None:
     assert error["code"] == "validation_failed"
     assert "shop_id" in error["message"]
     assert ShopPrice.objects.count() == 0
+
+
+def test_confirm_with_payload_shop_id_commits_shopless_job(client) -> None:
+    rice = make_product("Jeera Masino Rice", aliases=[])
+    shop = make_shop("Chosen Shop")
+    response = upload_voice(client, transcript())  # no shop_id submitted
+    assert response.status_code == 202
+    job_id = response.json()["job_id"]
+    assert get_job(job_id).shop_id is None
+
+    confirm = client.post(
+        _confirm_url(job_id),
+        {
+            "resolutions": [
+                {"item_index": 0, "canonical_product_id": str(rice.id)}
+            ],
+            "shop_id": str(shop.id),
+        },
+        format="json",
+    )
+    assert confirm.status_code == 200
+    assert confirm.json()["status"] == "completed"
+    saved = ShopPrice.objects.get()
+    assert saved.shop_id == shop.id
+    job = get_job(job_id)
+    assert job.shop_id == shop.id
+    assert job.committed_at is not None
+
+
+def test_confirm_payload_shop_id_validation(client) -> None:
+    rice = make_product("Jeera Masino Rice", aliases=[])
+    shop_a = make_shop("Shop A")
+    shop_b = make_shop("Shop B", 27.672, 85.322)
+
+    # Job without shop + unknown payload shop_id -> field-level 422.
+    response = upload_voice(client, transcript())
+    job_no_shop = response.json()["job_id"]
+    unknown = client.post(
+        _confirm_url(job_no_shop),
+        {
+            "resolutions": [
+                {"item_index": 0, "canonical_product_id": str(rice.id)}
+            ],
+            "shop_id": str(new_uuid()),
+        },
+        format="json",
+    )
+    assert unknown.status_code == 422
+    error = unknown.json()["error"]
+    assert error["code"] == "validation_failed"
+    assert {"field": "shop_id", "reason": "shop not found"} in error["details"]
+    assert ShopPrice.objects.count() == 0
+
+    # Job with shop A + mismatching payload shop B -> 422, nothing written.
+    job_id, _ = create_job(client, transcript(), shop_id=str(shop_a.id))
+    mismatch = client.post(
+        _confirm_url(job_id),
+        {
+            "resolutions": [
+                {"item_index": 0, "canonical_product_id": str(rice.id)}
+            ],
+            "shop_id": str(shop_b.id),
+        },
+        format="json",
+    )
+    assert mismatch.status_code == 422
+    assert mismatch.json()["error"]["code"] == "validation_failed"
+    assert "does not match" in mismatch.json()["error"]["message"]
+    assert ShopPrice.objects.count() == 0
+    assert get_job(job_id).committed_at is None
+
+    # Job with shop A + matching payload shop A -> ignored, commits for shop A.
+    matched = client.post(
+        _confirm_url(job_id),
+        {
+            "resolutions": [
+                {"item_index": 0, "canonical_product_id": str(rice.id)}
+            ],
+            "shop_id": str(shop_a.id),
+        },
+        format="json",
+    )
+    assert matched.status_code == 200
+    assert ShopPrice.objects.get().shop_id == shop_a.id
 
 
 def test_confirm_completed_job_is_a_noop_and_empty_job_never_bumps_trust(client) -> None:

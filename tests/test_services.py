@@ -8,7 +8,7 @@ import pytest
 
 from catalog.ids import new_uuid
 from services.matcher import cosine_similarity, embedding, resolve_product
-from services.privacy import purge_upload, redact_pii
+from services.privacy import redact_pii
 from services.search_cache import SearchCache
 from services.search_service import (
     SCORE_FLOOR,
@@ -92,20 +92,6 @@ def test_pii_redaction() -> None:
     assert "test.com" not in cleaned
     assert "4111 1111" not in cleaned
     assert "REDACTED" in cleaned
-
-
-def test_purge_upload_deletes_file(tmp_path) -> None:
-    target = tmp_path / "raw-upload.webm"
-    target.write_bytes(b"audio")
-    purge_upload(target)
-    assert not target.exists()
-    purge_upload(target)  # idempotent on a missing file
-
-
-def test_purge_upload_logs_failures(tmp_path, caplog) -> None:
-    with caplog.at_level("WARNING"):
-        purge_upload(tmp_path)  # a directory cannot be unlinked as a file
-    assert "could not purge raw upload" in caplog.text
 
 
 def test_models_expose_original_table_names() -> None:

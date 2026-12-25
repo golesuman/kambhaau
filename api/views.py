@@ -340,15 +340,28 @@ class ConfirmIngestJobView(APIView):
     def post(self, request: Any, job_id: str) -> Response:
         serializer = ConfirmRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        requested_shop_id = _uuid_str(data.get("shop_id"))
         resolutions = [
             ConfirmResolution(
                 item_index=entry["item_index"],
                 canonical_product_id=str(entry["canonical_product_id"]),
             )
-            for entry in serializer.validated_data.get("resolutions", [])
+            for entry in data.get("resolutions", [])
         ]
+        if requested_shop_id is not None:
+            job_before = get_job(job_id)
+            if job_before is None:
+                raise NotFound("job not found")
+            # Field-level 422 when the job lacks a shop and the payload supplies
+            # an unknown one. Jobs that already have a shop check equality (or
+            # replay as completed) inside confirm_job.
+            if job_before.shop_id is None and not (
+                Shop.objects.using("default").filter(pk=requested_shop_id).exists()
+            ):
+                raise DRFValidationError({"shop_id": "shop not found"})
         try:
-            job = confirm_job(job_id, resolutions)
+            job = confirm_job(job_id, resolutions, shop_id=requested_shop_id)
         except KeyError as exc:
             raise NotFound("job not found") from exc
         except ValueError as exc:

@@ -17,7 +17,8 @@ total_landed_cost = sum(price × qty) + round_trip_km × travel_rate
 - **Basket landed-cost optimization** — complete single-mart ranking, partial
   options (max 5, never mixed with complete), best 2-stop split with savings math
 - **Voice/photo ingestion** — deterministic local extractor, PII redaction,
-  immediate raw-upload purge, 1-tap confirmation with idempotent replay
+  raw uploads kept in memory only (never written to disk or DB), 1-tap
+  confirmation with idempotent replay
 - **Optional streaming read replica** — primary/replica router with automatic
   fallback; same-server demo via Compose profile `replica`, or a managed standby
   through env only
@@ -303,32 +304,44 @@ client, and a loopback-closed OSRM port — no external services or network.
 
 ### PostgreSQL integration tests (opt-in, not run by default)
 
-`tests/integration/` holds `@pytest.mark.integration` tests for the
-PostgreSQL-only paths: migration 0002 DDL (extensions, generated `search_tsv`,
-`kambhaau_alias_text` scalar/NULL safety, GIN/trgm/HNSW/GIST indexes, location
-trigger), prefix + trigram search, PostGIS nearby, basket optimize through real
-PostgreSQL, `seed_staples` real run counts, and — when a standby is configured —
-`pg_stat_replication` streaming plus router-selected reads on the replica with
-writes staying on the primary. They are skipped unless `POSTGRES_HOST` (or
-`INTEGRATION_DB=1`) is set together with the integration settings module:
+`tests/integration/` holds opt-in `@pytest.mark.integration` tests for the
+PostgreSQL-only paths: PostgreSQL schema objects (extensions, generated
+`search_tsv`, `kambhaau_alias_text` scalar/NULL safety, GIN/trgm/HNSW/GIST
+indexes, location trigger), prefix + trigram search, PostGIS nearby, basket
+optimize through real PostgreSQL, and `seed_staples` real run counts
+(`test_postgres.py`, primary-only — an autouse fixture disables the replica
+router so this module behaves the same whether or not replica env is set). The
+`@pytest.mark.replica` test (`test_replica.py`) checks `pg_stat_replication`
+streaming, router-selected reads on the standby, and primary-only writes; it
+needs a streaming standby. Everything is skipped unless `POSTGRES_HOST` (or
+`INTEGRATION_DB=1`) is set together with the integration settings module.
+
+Run the primary-only and replica suites separately:
 
 ```sh
 # 1. Start the Compose primary (owner-run; pytest never starts Docker itself)
 docker compose up -d postgres-primary redis
 
-# 2. Run the integration tests with the same POSTGRES_* credentials as Compose
-#    (POSTGRES_HOST=localhost; POSTGRES_DB/USER default kambhaau; POSTGRES_PORT
-#    default 5432; POSTGRES_PASSWORD = the value in your .env)
+# 2. Primary-only integration tests (no replica; uses the same POSTGRES_*
+#    credentials as Compose: POSTGRES_HOST=localhost, POSTGRES_DB/USER default
+#    kambhaau, POSTGRES_PORT default 5432, POSTGRES_PASSWORD = value in .env)
 POSTGRES_HOST=localhost POSTGRES_PASSWORD=<from .env> \
 DJANGO_SETTINGS_MODULE=config.settings.integration \
-  .venv/bin/python -m pytest -m integration -q
+  .venv/bin/python -m pytest -m "integration and not replica" -q
 
-# Optional replica tests (streaming standby on host port 5433):
+# 3. Optional replica test in a separate run (needs the streaming standby
+#    published on host port 5433; sets POSTGRES_REPLICA_HOST so the router and
+#    replica alias are installed):
 docker compose --profile replica up -d postgres-replica
-POSTGRES_HOST=localhost POSTGRES_REPLICA_HOST=localhost POSTGRES_REPLICA_PORT=5433 \
-  DJANGO_SETTINGS_MODULE=config.settings.integration \
-  .venv/bin/python -m pytest -m integration -q
+POSTGRES_HOST=localhost POSTGRES_PASSWORD=<from .env> \
+POSTGRES_REPLICA_HOST=localhost POSTGRES_REPLICA_PORT=5433 \
+DJANGO_SETTINGS_MODULE=config.settings.integration \
+  .venv/bin/python -m pytest -m replica -q
 ```
+
+(Plain `-m integration` runs both suites in one session; `test_postgres.py`
+still ignores replica routing, so it remains valid with `POSTGRES_REPLICA_HOST`
+set, but separate runs keep the primary-only and replica setups distinct.)
 
 `config.settings.integration` wires Django to the real PostgreSQL primary from
 the `POSTGRES_*` env (pytest-django creates a throwaway `test_<POSTGRES_DB>`
@@ -359,8 +372,12 @@ Compose stack. Nothing was pushed, hosted, or SSHed.
   prices (`catalog/pilot_seed.json` holds stable UUIDv7 IDs).
 - Ingestion jobs are stored in the `ingestion_jobs` table, so any Gunicorn worker
   can read and confirm a job. Extraction still runs inline in the request process;
-  there is no background queue/worker and no TTL/retention purge (rows are kept in
-  `ingestion_jobs`), so a crash mid-request can leave a `pending`/`processing` row.
+  there is no background queue/worker, so a crash mid-request can leave a
+  `pending`/`processing` row. Retention is handled by `manage.py purge_ingest_jobs`
+  (default `--older-than-days 14`): it marks stale pending/processing jobs failed
+  and deletes failed/completed jobs older than the window (completed jobs' prices
+  live in `shop_prices`/`price_history`, so they survive). Run it daily from cron,
+  e.g. `0 3 * * * cd /opt/kambhaau-django && docker compose exec -T web python manage.py purge_ingest_jobs --older-than-days 14`.
   Raw upload bytes are held in memory during the request and are never written to
   disk or the database; only redacted item dicts are stored in `raw_extracted_json`.
 - Extraction always leaves non-failed jobs in `needs_review` (auto-matched items are

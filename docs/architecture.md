@@ -18,7 +18,7 @@
 | `services/search_service.py` | pure `normalize`, `similarity`, `product_score`, `rank_products`; `SearchResponse`/`SearchResult` output shapes |
 | `services/search_cache.py` | thread-safe bounded (512, FIFO) in-process search cache, TTL from settings |
 | `services/matcher.py` | SHA-256 hashed embeddings, cosine similarity, ≥ 0.88 product resolution |
-| `services/privacy.py` | phone/PAN/email/card redaction + `purge_upload` |
+| `services/privacy.py` | phone/PAN/email/card redaction (raw upload bytes stay in memory and never hit disk) |
 | `services/osrm_client.py` | sync OSRM client with timeout + haversine × 2 × 1.35 fallback |
 | `services/geo.py` | sync Redis GEO read-index client (`GEOADD`/`GEOSEARCH`/hash meta), fake-client friendly |
 | `services/meili.py` | sync Meilisearch client + index settings/rebuild; lazy per-process readiness probe (`GET /indexes/{index}`, cached) |
@@ -131,6 +131,20 @@ replication role and adds `host replication <user> all scram-sha-256` to
 `hot_standby=on`. Extensions and schema replicate physically (base backup), so
 migrations never run on the standby.
 
+Replication is **asynchronous**: neither `synchronous_commit` nor
+`synchronous_standby_names` is set on the primary (defaults:
+`synchronous_commit=on`, empty `synchronous_standby_names`), so commits never
+wait on the standby and writes cannot stall if the standby is slow or down. The
+trade-off is replication lag: discovery reads may briefly miss a just-written
+price (use `.using("default")` for read-after-write). To require synchronous
+standby acknowledgement instead, set `synchronous_standby_names = '*'` (or a
+named standby) and `synchronous_commit = 'on'`/`'remote_apply'` on the primary —
+at the cost of blocking/failing writes whenever no synchronous standby is
+connected. No physical replication slot is created (the standby streams via its
+`primary_conninfo`), so WAL is not retained for an offline standby: if required
+segments are recycled during a long outage, rebuild the standby from a fresh
+`pg_basebackup`.
+
 Production can be a separate or managed PostgreSQL standby: only
 `POSTGRES_REPLICA_HOST/PORT/DB/USER/PASSWORD` change; code is identical.
 Limitations: colocated standby is not HA and not a backup; replication is
@@ -220,15 +234,18 @@ Optional backends — why defaults stay on PostgreSQL:
   subprocess-checks the settings split, placeholder-secret rejection and
   production fail-fast; `test_routers.py` unit-tests the router hint precedence.
 - `tests/integration/` (`@pytest.mark.integration`) covers real PostgreSQL:
-  migration 0002 DDL (extensions, generated `search_tsv`, `kambhaau_alias_text`
-  scalar/NULL safety, GIN/trgm/HNSW/GIST indexes, location trigger),
-  prefix + trigram search, PostGIS nearby, basket optimize, `seed_staples` real
-  run counts, and — with `POSTGRES_REPLICA_HOST` — `pg_stat_replication`
-  streaming plus router-selected replica reads vs primary writes. Without
+  schema objects (extensions, generated `search_tsv`, `kambhaau_alias_text`
+  scalar/NULL safety, GIN/trgm/HNSW/GIST indexes, location trigger), prefix +
+  trigram search, PostGIS nearby, basket optimize, `seed_staples` real run
+  counts (`test_postgres.py`, primary-only via an autouse fixture clearing
+  `DATABASE_ROUTERS`), and — marked `@pytest.mark.replica` in `test_replica.py`
+  with `POSTGRES_REPLICA_HOST` set — `pg_stat_replication` streaming plus
+  router-selected replica reads vs primary writes. Without
   `POSTGRES_HOST`/`INTEGRATION_DB=1` and `config.settings.integration` they are
   auto-skipped with a clear reason, so no network, Postgres, Redis, OSRM, or AI
   keys are required for the default `pytest` run. README documents how to run
-  them against the Compose stack; they are not run by CI.
+  the primary-only (`-m "integration and not replica"`) and replica (`-m replica`)
+  suites against the Compose stack; they are not run by CI.
 - Runtime dependencies (`requirements.txt`) are separated from test tooling
   (`requirements-dev.txt`, includes `-r requirements.txt`); the container image
   installs runtime only and CI installs dev.
