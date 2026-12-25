@@ -111,18 +111,21 @@ class ShopGeoIndex:
         return len(shops)
 
     def nearby(self, lat: float, lng: float, radius_km: float) -> list[GeoHit]:
+        # Real Redis syntax: GEOSEARCH key FROMLONLAT <lng> <lat> BYRADIUS <r> km
+        # WITHCOORD WITHDIST ASC (FROMLONLAT takes longitude then latitude; there
+        # is no separate FROMLAT token).
         raw = self.client.execute_command(
             "GEOSEARCH",
             self.key,
             "FROMLONLAT",
             lng,
-            "FROMLAT",
             lat,
             "BYRADIUS",
             radius_km,
             "km",
             "WITHCOORD",
             "WITHDIST",
+            "ASC",
         )
         if not raw:
             return []
@@ -138,7 +141,7 @@ class ShopGeoIndex:
         for shop_id in ids:
             pipe.hgetall(self._meta_key(shop_id))
         metas = pipe.execute()
-        return [
+        hits = [
             GeoHit(
                 id=shop_id,
                 name=str(meta.get("name", shop_id)) if meta else shop_id,
@@ -152,6 +155,9 @@ class ShopGeoIndex:
             )
             for shop_id, meta in zip(ids, metas)
         ]
+        # Defensive: contract order is distance ascending, then shop id.
+        hits.sort(key=lambda hit: (hit.distance_km, hit.id))
+        return hits
 
     def close(self) -> None:
         close = getattr(self.client, "close", None)
