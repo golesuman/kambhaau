@@ -253,33 +253,36 @@ class ShopQuerySet(KambhaauQuerySet):
         lng: float,
         owner_id: str | uuid.UUID | None = None,
     ) -> Any:
-        """Create a shop on the primary and write it through to the Redis GEO index."""
-        shop = self.using(self._write_db()).create(
-            owner_id=_optional_uuid(owner_id),
-            name=name,
-            ward_or_area=ward_or_area,
-            lat=lat,
-            lng=lng,
-        )
-        shop.distance_km = None  # not computed for a newly registered shop
-        if settings.GEO_BACKEND == "redis":
-            try:
-                from services.geo import get_shop_geo_index
+        """Create a shop and enqueue ``shop.registered`` in one transaction.
 
-                get_shop_geo_index().add_shop(
-                    str(shop.id),
-                    shop.name,
-                    shop.ward_or_area,
-                    shop.lat,
-                    shop.lng,
-                    shop.is_verified_merchant,
-                )
-            except Exception:
-                logger.warning(
-                    "redis geo write-through failed for shop %s",
-                    shop.id,
-                    exc_info=True,
-                )
+        The optional Redis GEO index is updated asynchronously by the
+        ``sync_shop_geo`` Celery task (dispatched by the outbox relay). In
+        local/test eager mode the relay runs right after the transaction
+        closes, so the index is updated before this method returns.
+        """
+        from outbox.enums import OutboxAggregateType, OutboxEventType
+        from outbox.models import OutboxEvent
+
+        write_db = self._write_db()
+        with transaction.atomic(using=write_db):
+            shop = self.using(write_db).create(
+                owner_id=_optional_uuid(owner_id),
+                name=name,
+                ward_or_area=ward_or_area,
+                lat=lat,
+                lng=lng,
+            )
+            OutboxEvent.objects.using(write_db).enqueue(
+                OutboxEventType.SHOP_REGISTERED,
+                OutboxAggregateType.SHOP,
+                shop.id,
+                {"shop_id": str(shop.id)},
+                dedupe_key=f"shop.registered:{shop.id}",
+            )
+        shop.distance_km = None  # not computed for a newly registered shop
+        from outbox.relay import schedule_outbox_dispatch
+
+        schedule_outbox_dispatch()
         return shop
 
     def rebuild_geo_index(self) -> int:

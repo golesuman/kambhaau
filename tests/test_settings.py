@@ -22,6 +22,20 @@ _STRIPPED_ENV_KEYS = {
     "POSTGRES_REPLICA_DB",
     "POSTGRES_REPLICA_USER",
     "POSTGRES_REPLICA_PASSWORD",
+    "CELERY_BROKER_URL",
+    "CELERY_RESULT_BACKEND",
+    "CELERY_TASK_ALWAYS_EAGER",
+    "CELERY_TASK_EAGER_PROPAGATES",
+    "OUTBOX_MAX_ATTEMPTS",
+    "OUTBOX_CLAIM_TIMEOUT_SECONDS",
+    "OUTBOX_POLL_INTERVAL_SECONDS",
+    "OUTBOX_BATCH_SIZE",
+    "OUTBOX_MAX_BACKOFF_SECONDS",
+    "OUTBOX_RETENTION_DAYS",
+    "OUTBOX_FAILED_RETENTION_DAYS",
+    "INGEST_STUCK_MINUTES",
+    "IDEMPOTENCY_TTL_HOURS",
+    "IDEMPOTENCY_LOCK_TIMEOUT_SECONDS",
 }
 
 GOOD_SECRET = "ci-only-secret-key-0123456789abcdef0123456789abcdef"
@@ -170,6 +184,185 @@ def test_build_databases_sqlite_ignores_replica_env() -> None:
     )
     assert set(databases) == {"default"}
     assert databases["default"]["ENGINE"] == "django.db.backends.sqlite3"
+
+
+def _probe_settings_values(
+    settings_module: str, extra_env: dict[str, str], names: list[str]
+) -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if key not in _STRIPPED_ENV_KEYS}
+    env.update(extra_env)
+    env["DJANGO_SETTINGS_MODULE"] = settings_module
+    prints = ";".join(
+        f"print({name!r} + '=' + repr(getattr(settings, {name!r})))" for name in names
+    )
+    code = (
+        "import django; django.setup();"
+        "from django.conf import settings;"
+        f"{prints}"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=BASE_DIR,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    values: dict[str, str] = {}
+    for line in result.stdout.strip().splitlines():
+        name, _, value = line.partition("=")
+        values[name] = value
+    return values
+
+
+# --- Background processing (Celery + outbox) settings -----------------------
+_CELERY_KNOBS = [
+    "CELERY_BROKER_URL",
+    "CELERY_RESULT_BACKEND",
+    "CELERY_TASK_IGNORE_RESULT",
+    "CELERY_TASK_ALWAYS_EAGER",
+    "CELERY_TASK_EAGER_PROPAGATES",
+    "CELERY_BROKER_TRANSPORT_OPTIONS",
+    "CELERY_TIMEZONE",
+    "CELERY_TASK_ACKS_LATE",
+    "CELERY_TASK_REJECT_ON_WORKER_LOST",
+    "CELERY_WORKER_PREFETCH_MULTIPLIER",
+    "CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP",
+    "CELERY_TASK_TRACK_STARTED",
+]
+_IDEMPOTENCY_KNOBS = ["IDEMPOTENCY_TTL_HOURS", "IDEMPOTENCY_LOCK_TIMEOUT_SECONDS"]
+
+
+def test_local_celery_defaults_to_eager_redis_broker_and_localhost() -> None:
+    values = _probe_settings_values(
+        "config.settings.local",
+        {"DJANGO_SECRET_KEY": GOOD_SECRET},
+        _CELERY_KNOBS
+        + ["OUTBOX_MAX_ATTEMPTS", "INGEST_STUCK_MINUTES"]
+        + _IDEMPOTENCY_KNOBS,
+    )
+    assert values["CELERY_BROKER_URL"] == "'redis://localhost:6379/1'"
+    assert values["CELERY_RESULT_BACKEND"] == "None"
+    assert values["CELERY_TASK_IGNORE_RESULT"] == "True"
+    assert values["CELERY_TASK_ALWAYS_EAGER"] == "True"
+    assert values["CELERY_TASK_EAGER_PROPAGATES"] == "False"
+    assert values["CELERY_BROKER_TRANSPORT_OPTIONS"] == "{'visibility_timeout': 3600}"
+    assert values["CELERY_TIMEZONE"] == "'UTC'"
+    assert values["CELERY_TASK_ACKS_LATE"] == "True"
+    assert values["CELERY_TASK_REJECT_ON_WORKER_LOST"] == "True"
+    assert values["CELERY_WORKER_PREFETCH_MULTIPLIER"] == "1"
+    assert values["CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP"] == "True"
+    assert values["CELERY_TASK_TRACK_STARTED"] == "True"
+    assert values["OUTBOX_MAX_ATTEMPTS"] == "5"
+    assert values["INGEST_STUCK_MINUTES"] == "15"
+    assert values["IDEMPOTENCY_TTL_HOURS"] == "24"
+    assert values["IDEMPOTENCY_LOCK_TIMEOUT_SECONDS"] == "60"
+
+
+def test_local_celery_env_overrides_accept_rabbitmq_and_result_backend() -> None:
+    values = _probe_settings_values(
+        "config.settings.local",
+        {
+            "DJANGO_SECRET_KEY": GOOD_SECRET,
+            "CELERY_BROKER_URL": "amqp://kambhaau:secret@rabbitmq:5672//",
+            "CELERY_TASK_ALWAYS_EAGER": "false",
+            "CELERY_RESULT_BACKEND": "redis://localhost:6379/2",
+            "OUTBOX_MAX_ATTEMPTS": "7",
+            "INGEST_STUCK_MINUTES": "20",
+        },
+        [
+            "CELERY_BROKER_URL",
+            "CELERY_RESULT_BACKEND",
+            "CELERY_TASK_IGNORE_RESULT",
+            "CELERY_TASK_ALWAYS_EAGER",
+            "CELERY_BROKER_TRANSPORT_OPTIONS",
+            "OUTBOX_MAX_ATTEMPTS",
+            "INGEST_STUCK_MINUTES",
+        ],
+    )
+    assert values["CELERY_BROKER_URL"] == "'amqp://kambhaau:secret@rabbitmq:5672//'"
+    assert values["CELERY_RESULT_BACKEND"] == "'redis://localhost:6379/2'"
+    assert values["CELERY_TASK_IGNORE_RESULT"] == "False"
+    assert values["CELERY_TASK_ALWAYS_EAGER"] == "False"
+    # Redis-only transport options are omitted for AMQP so RabbitMQ is unchanged.
+    assert values["CELERY_BROKER_TRANSPORT_OPTIONS"] == "{}"
+    assert values["OUTBOX_MAX_ATTEMPTS"] == "7"
+    assert values["INGEST_STUCK_MINUTES"] == "20"
+
+
+def test_production_celery_defaults_to_non_eager_with_redis_broker() -> None:
+    values = _probe_settings_values(
+        "config.settings.production",
+        _prod_env(),
+        _CELERY_KNOBS + _IDEMPOTENCY_KNOBS,
+    )
+    assert values["CELERY_BROKER_URL"] == "'redis://localhost:6379/1'"
+    assert values["CELERY_RESULT_BACKEND"] == "None"
+    assert values["CELERY_TASK_IGNORE_RESULT"] == "True"
+    assert values["CELERY_TASK_ALWAYS_EAGER"] == "False"
+    assert values["CELERY_TASK_EAGER_PROPAGATES"] == "False"
+    assert values["CELERY_BROKER_TRANSPORT_OPTIONS"] == "{'visibility_timeout': 3600}"
+    assert values["IDEMPOTENCY_TTL_HOURS"] == "24"
+    assert values["IDEMPOTENCY_LOCK_TIMEOUT_SECONDS"] == "60"
+
+
+def test_production_celery_accepts_amqp_broker_env() -> None:
+    values = _probe_settings_values(
+        "config.settings.production",
+        _prod_env(CELERY_BROKER_URL="amqp://user:pass@rabbitmq:5672//"),
+        ["CELERY_BROKER_URL", "CELERY_BROKER_TRANSPORT_OPTIONS", "CELERY_TASK_ALWAYS_EAGER"],
+    )
+    assert values["CELERY_BROKER_URL"] == "'amqp://user:pass@rabbitmq:5672//'"
+    assert values["CELERY_BROKER_TRANSPORT_OPTIONS"] == "{}"
+    assert values["CELERY_TASK_ALWAYS_EAGER"] == "False"
+
+
+def test_test_settings_pin_celery_eager_and_outbox_knobs() -> None:
+    values = _probe_settings_values(
+        "config.settings.test",
+        {
+            "CELERY_TASK_ALWAYS_EAGER": "false",
+            "CELERY_BROKER_URL": "redis://elsewhere:6379/9",
+            "OUTBOX_MAX_ATTEMPTS": "99",
+            "IDEMPOTENCY_TTL_HOURS": "1",
+            "IDEMPOTENCY_LOCK_TIMEOUT_SECONDS": "1",
+        },
+        [
+            "CELERY_BROKER_URL",
+            "CELERY_RESULT_BACKEND",
+            "CELERY_TASK_IGNORE_RESULT",
+            "CELERY_TASK_ALWAYS_EAGER",
+            "CELERY_TASK_EAGER_PROPAGATES",
+            "CELERY_BROKER_TRANSPORT_OPTIONS",
+            "OUTBOX_MAX_ATTEMPTS",
+            "OUTBOX_CLAIM_TIMEOUT_SECONDS",
+            "OUTBOX_POLL_INTERVAL_SECONDS",
+            "OUTBOX_BATCH_SIZE",
+            "OUTBOX_MAX_BACKOFF_SECONDS",
+            "OUTBOX_RETENTION_DAYS",
+            "OUTBOX_FAILED_RETENTION_DAYS",
+            "INGEST_STUCK_MINUTES",
+            "IDEMPOTENCY_TTL_HOURS",
+            "IDEMPOTENCY_LOCK_TIMEOUT_SECONDS",
+        ],
+    )
+    assert values["CELERY_BROKER_URL"] == "'memory://'"
+    assert values["CELERY_RESULT_BACKEND"] == "None"
+    assert values["CELERY_TASK_IGNORE_RESULT"] == "True"
+    assert values["CELERY_TASK_ALWAYS_EAGER"] == "True"
+    assert values["CELERY_TASK_EAGER_PROPAGATES"] == "True"
+    assert values["CELERY_BROKER_TRANSPORT_OPTIONS"] == "{}"
+    assert values["OUTBOX_MAX_ATTEMPTS"] == "5"
+    assert values["OUTBOX_CLAIM_TIMEOUT_SECONDS"] == "60"
+    assert values["OUTBOX_POLL_INTERVAL_SECONDS"] == "1.0"
+    assert values["OUTBOX_BATCH_SIZE"] == "100"
+    assert values["OUTBOX_MAX_BACKOFF_SECONDS"] == "3600"
+    assert values["OUTBOX_RETENTION_DAYS"] == "7"
+    assert values["OUTBOX_FAILED_RETENTION_DAYS"] == "30"
+    assert values["INGEST_STUCK_MINUTES"] == "15"
+    assert values["IDEMPOTENCY_TTL_HOURS"] == "24"
+    assert values["IDEMPOTENCY_LOCK_TIMEOUT_SECONDS"] == "60"
 
 
 # --- Environment modules ----------------------------------------------------

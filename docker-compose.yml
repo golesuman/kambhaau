@@ -10,6 +10,13 @@
 #   postgres-primary  PostgreSQL 16 + PostGIS + pg_trgm + pgvector + pg_uuidv7
 #   redis             optional derived indexes (Redis GEO read index)
 #   web               Django + DRF on Gunicorn (config.settings.production)
+#   worker            Celery worker (queues ingest, indexing, maintenance)
+#   beat              Celery beat (daily retention tasks, UTC)
+#   relay             outbox relay loop (manage.py publish_outbox --loop)
+#
+# Background services reuse the web image but override the entrypoint so they
+# never run migrations or rebuild indexes; they wait for web to be healthy
+# (migrations applied by web's entrypoint).
 #
 # Profiles (off by default):
 #   replica  postgres-replica, a streaming physical standby initialised with
@@ -66,6 +73,21 @@ x-app-env: &app-env
   CONN_MAX_AGE: ${CONN_MAX_AGE:-60}
   SECURE_SSL_REDIRECT: ${SECURE_SSL_REDIRECT:-true}
   SECURE_HSTS_SECONDS: ${SECURE_HSTS_SECONDS:-31536000}
+  CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/1}
+  CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-}
+  CELERY_TASK_ALWAYS_EAGER: ${CELERY_TASK_ALWAYS_EAGER:-false}
+  CELERY_TASK_EAGER_PROPAGATES: ${CELERY_TASK_EAGER_PROPAGATES:-false}
+  CELERY_WORKER_CONCURRENCY: ${CELERY_WORKER_CONCURRENCY:-2}
+  OUTBOX_MAX_ATTEMPTS: ${OUTBOX_MAX_ATTEMPTS:-5}
+  OUTBOX_CLAIM_TIMEOUT_SECONDS: ${OUTBOX_CLAIM_TIMEOUT_SECONDS:-60}
+  OUTBOX_POLL_INTERVAL_SECONDS: ${OUTBOX_POLL_INTERVAL_SECONDS:-1}
+  OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-100}
+  OUTBOX_MAX_BACKOFF_SECONDS: ${OUTBOX_MAX_BACKOFF_SECONDS:-3600}
+  OUTBOX_RETENTION_DAYS: ${OUTBOX_RETENTION_DAYS:-7}
+  OUTBOX_FAILED_RETENTION_DAYS: ${OUTBOX_FAILED_RETENTION_DAYS:-30}
+  INGEST_STUCK_MINUTES: ${INGEST_STUCK_MINUTES:-15}
+  IDEMPOTENCY_TTL_HOURS: ${IDEMPOTENCY_TTL_HOURS:-24}
+  IDEMPOTENCY_LOCK_TIMEOUT_SECONDS: ${IDEMPOTENCY_LOCK_TIMEOUT_SECONDS:-60}
 
 services:
   postgres-primary:
@@ -158,6 +180,72 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:${WEB_HOST_PORT:-8000}:8000"
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: kambhaau/web:local
+    restart: unless-stopped
+    environment: *app-env
+    entrypoint: ["/opt/venv/bin/celery"]
+    command:
+      - "-A"
+      - "config"
+      - "worker"
+      - "-l"
+      - "info"
+      - "-Q"
+      - "ingest,indexing,maintenance"
+      - "--concurrency=${CELERY_WORKER_CONCURRENCY:-2}"
+    depends_on:
+      web:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+
+  beat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: kambhaau/web:local
+    restart: unless-stopped
+    environment: *app-env
+    entrypoint: ["/opt/venv/bin/celery"]
+    command: ["-A", "config", "beat", "-l", "info"]
+    depends_on:
+      web:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+
+  relay:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: kambhaau/web:local
+    restart: unless-stopped
+    environment: *app-env
+    entrypoint: ["/opt/venv/bin/python"]
+    command:
+      - "manage.py"
+      - "publish_outbox"
+      - "--loop"
+      - "--interval"
+      - "${OUTBOX_POLL_INTERVAL_SECONDS:-1}"
+      - "--batch-size"
+      - "${OUTBOX_BATCH_SIZE:-100}"
+    depends_on:
+      web:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      disable: true
 
   caddy:
     image: caddy:2-alpine

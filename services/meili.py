@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Sequence
+from enum import StrEnum
 from functools import lru_cache
 from typing import Any
 
@@ -34,6 +35,11 @@ ATTRIBUTES = [
 BATCH_SIZE = 1000
 SEARCHABLE_ATTRIBUTES = ["name_en", "name_ne", "aliases", "brand", "category"]
 FILTERABLE_ATTRIBUTES = ["category", "unit_type"]
+
+
+class MeiliTaskStatus(StrEnum):
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
 
 
 class MeiliProductIndex:
@@ -133,9 +139,9 @@ class MeiliProductIndex:
             response.raise_for_status()
             payload = response.json()
             status = payload.get("status")
-            if status == "succeeded":
+            if status == MeiliTaskStatus.SUCCEEDED:
                 return
-            if status == "failed":
+            if status == MeiliTaskStatus.FAILED:
                 detail = payload.get("error", {}).get("message", "unknown error")
                 raise RuntimeError(f"Meilisearch task {task_uid} failed: {detail}")
             time.sleep(0.1)

@@ -12,15 +12,28 @@ from django.test.utils import CaptureQueriesContext
 from catalog.ids import new_uuid
 from catalog.models import IngestionJob, PriceHistory, Shop, ShopPrice
 from services.optimizer import haversine_route_km, money
-from tests.conftest import make_price, make_product, make_shop, make_user
+from tests.conftest import (
+    envelope,
+    error_data,
+    make_price,
+    make_product,
+    make_shop,
+    make_user,
+    success_data,
+)
 
 pytestmark = pytest.mark.django_db
 
 
 def _expect_error_envelope(payload: dict) -> dict:
-    assert set(payload) == {"error"}
+    """Assert the wrapped error envelope (success/data/error/meta) and return error."""
+    assert set(payload) == {"success", "data", "error", "meta"}
+    assert payload["success"] is False
+    assert payload["data"] is None
+    assert payload["meta"] == {}
     error = payload["error"]
     assert set(error) == {"code", "message", "details"}
+    assert isinstance(error["code"], str) and error["code"]
     assert isinstance(error["message"], str) and error["message"]
     assert isinstance(error["details"], list)
     return error
@@ -30,6 +43,7 @@ def test_health(client) -> None:
     for path in ("/health", "/api/v1/health"):
         response = client.get(path)
         assert response.status_code == 200
+        # Health probes are the explicit non-envelope exception.
         assert response.json() == {"status": "ok"}
 
 
@@ -44,7 +58,7 @@ def test_search_shape_and_aliases(client) -> None:
     for query in ("chaamal", "chamal", "चामल", "jeera masino"):
         response = client.get("/api/v1/search", {"q": query, "limit": 5})
         assert response.status_code == 200, query
-        payload = response.json()
+        payload = success_data(response)
         assert payload["query"] == query
         assert payload["results"][0]["id"] == str(rice.id)
         first = payload["results"][0]
@@ -68,14 +82,14 @@ def test_search_score_floor_and_ordering(client) -> None:
     partial = make_product("Chamal Rice", name_ne=None, aliases=[])
     response = client.get("/api/v1/search", {"q": "chamal"})
     assert response.status_code == 200
-    results = response.json()["results"]
+    results = success_data(response)["results"]
     assert [item["id"] for item in results] == [str(exact.id), str(partial.id)]
     assert results[0]["score"] == 1.0
     assert results[0]["score"] > results[1]["score"]
 
     miss = client.get("/api/v1/search", {"q": "zzzzzzzz"})
     assert miss.status_code == 200
-    assert miss.json()["results"] == []
+    assert success_data(miss)["results"] == []
 
 
 def test_search_limit_cap_and_validation(client) -> None:
@@ -103,7 +117,7 @@ def test_search_typo_finds_product_without_exact_alias(client) -> None:
     rice = make_product("Jeera Masino Rice", name_ne=None, aliases=["chaamal"])
     response = client.get("/api/v1/search", {"q": "chamal"})
     assert response.status_code == 200
-    assert str(rice.id) in [r["id"] for r in response.json()["results"]]
+    assert str(rice.id) in [r["id"] for r in success_data(response)["results"]]
 
 
 def test_search_honours_limit(client) -> None:
@@ -111,7 +125,7 @@ def test_search_honours_limit(client) -> None:
     make_product("Chamal Rice", name_ne=None, aliases=[])
     response = client.get("/api/v1/search", {"q": "chamal", "limit": 1})
     assert response.status_code == 200
-    results = response.json()["results"]
+    results = success_data(response)["results"]
     assert len(results) == 1
     assert results[0]["name_en"] == "Chamal"
 
@@ -133,7 +147,7 @@ def test_search_requires_both_coordinates_and_min_price_is_null_without_them(
 
     response = client.get("/api/v1/search", {"q": "rice"})
     assert response.status_code == 200
-    assert response.json()["results"][0]["min_nearby_price_npr"] is None
+    assert success_data(response)["results"][0]["min_nearby_price_npr"] is None
 
 
 def test_search_min_nearby_price_uses_only_nearby_in_stock_prices(client) -> None:
@@ -150,7 +164,7 @@ def test_search_min_nearby_price_uses_only_nearby_in_stock_prices(client) -> Non
         {"q": "chaamal", "lat": 27.67, "lng": 85.32, "radius_km": 3.0},
     )
     assert response.status_code == 200
-    result = response.json()["results"][0]
+    result = success_data(response)["results"][0]
     assert result["id"] == str(rice.id)
     assert result["min_nearby_price_npr"] == 120.0
 
@@ -161,12 +175,12 @@ def test_repeated_search_uses_short_lived_cache(client, settings) -> None:
     params = {"q": "chaamal", "limit": 5}
     first = client.get("/api/v1/search", params)
     assert first.status_code == 200
-    assert first.json()["results"][0]["id"] == str(rice.id)
+    assert success_data(first)["results"][0]["id"] == str(rice.id)
 
     with CaptureQueriesContext(connection) as queries:
         second = client.get("/api/v1/search", params)
     assert second.status_code == 200
-    assert second.json() == first.json()
+    assert success_data(second) == success_data(first)
     assert len(queries) == 0  # served from the in-process cache
 
     # A different query is a different cache key and hits the database again.
@@ -185,7 +199,7 @@ def test_shops_nearby_radius_and_sorting(client) -> None:
         "/api/v1/shops/nearby", {"lat": 27.67, "lng": 85.32, "radius_km": 3.0}
     )
     assert response.status_code == 200
-    shops = response.json()["shops"]
+    shops = success_data(response)["shops"]
     assert [item["id"] for item in shops] == [str(near.id), str(middle.id)]
     assert shops[0]["ward_or_area"] == "Jawalakhel"
     assert shops[0]["distance_km"] <= shops[1]["distance_km"]
@@ -203,7 +217,7 @@ def test_shops_nearby_radius_and_sorting(client) -> None:
     tighter = client.get(
         "/api/v1/shops/nearby", {"lat": 27.67, "lng": 85.32, "radius_km": 0.5}
     )
-    assert [item["id"] for item in tighter.json()["shops"]] == [str(near.id)]
+    assert [item["id"] for item in success_data(tighter)["shops"]] == [str(near.id)]
 
     for params in (
         {"lng": 85.32},
@@ -244,7 +258,7 @@ def test_basket_optimize_api_ranking_by_landed_cost(client) -> None:
         format="json",
     )
     assert response.status_code == 200
-    payload = response.json()
+    payload = success_data(response)
     assert payload["count"] == 2
     assert payload["routing"] == "haversine_fallback"
     totals = [option["total_landed_cost_npr"] for option in payload["results"]]
@@ -296,7 +310,7 @@ def test_basket_optimize_split_stops_via_api(client) -> None:
     }
     response = client.post("/api/v1/basket/optimize", body, format="json")
     assert response.status_code == 200
-    payload = response.json()
+    payload = success_data(response)
     split = payload["best_split"]
     assert split is not None
     assert len(split["stops"]) == 2
@@ -321,7 +335,7 @@ def test_basket_optimize_split_stops_via_api(client) -> None:
         format="json",
     )
     assert no_split.status_code == 200
-    assert no_split.json()["best_split"] is None
+    assert success_data(no_split)["best_split"] is None
 
 
 def test_basket_optimize_validation_envelope(client) -> None:
@@ -419,7 +433,7 @@ def test_manual_prices_upsert_and_validation(client) -> None:
         format="json",
     )
     assert response.status_code == 200
-    payload = response.json()
+    payload = success_data(response)
     assert payload["updated"] == 1
     assert len(payload["price_ids"]) == 1
     assert product_row.id
@@ -453,7 +467,7 @@ def test_manual_prices_upsert_and_validation(client) -> None:
         format="json",
     )
     assert batch.status_code == 200
-    assert batch.json()["updated"] == 2
+    assert success_data(batch)["updated"] == 2
     assert ShopPrice.objects.count() == 2
     assert PriceHistory.objects.count() == 3
     row.refresh_from_db()
@@ -563,7 +577,7 @@ def test_oversized_content_length_is_rejected_before_parsing(
         "/api/v1/ingest/voice", {"file": oversized}, format="multipart"
     )
     assert response.status_code == 413
-    error = _expect_error_envelope(response.json())
+    error = error_data(response, status_code=413)
     assert error == {
         "code": "payload_too_large",
         "message": "upload too large",
@@ -577,7 +591,7 @@ def test_oversized_content_length_is_rejected_before_parsing(
         "/api/v1/basket/optimize", data=big_json, content_type="application/json"
     )
     assert json_response.status_code == 413
-    assert json_response.json()["error"]["code"] == "payload_too_large"
+    assert error_data(json_response)["code"] == "payload_too_large"
 
 
 def test_file_upload_memory_threshold_matches_request_body_cap(settings) -> None:
@@ -615,6 +629,7 @@ def test_integrity_errors_map_to_generic_422_envelope() -> None:
     assert response is not None
     assert response.status_code == 422
     body = response.data
+    assert body["success"] is False and body["data"] is None and body["meta"] == {}
     assert body["error"]["code"] == "validation_failed"
     assert body["error"]["details"] == []
     assert "secret_constraint" not in json.dumps(body)
@@ -635,7 +650,7 @@ def test_shop_registration_and_validation(client) -> None:
         format="json",
     )
     assert response.status_code == 201
-    payload = response.json()
+    payload = success_data(response)
     assert payload["name"] == "New Kirana"
     assert payload["distance_km"] is None
     row = Shop.objects.get(id=payload["id"])
@@ -736,8 +751,11 @@ def test_admin_gate_fails_closed_and_dev_bypass_rules(client, settings) -> None:
 def test_http_errors_use_error_envelope(client) -> None:
     missing = client.get("/api/v1/no-such-route")
     assert missing.status_code == 404
-    assert missing.json() == {
-        "error": {"code": "not_found", "message": "Not Found", "details": []}
+    assert envelope(missing) == {
+        "success": False,
+        "data": None,
+        "error": {"code": "not_found", "message": "Not Found", "details": []},
+        "meta": {},
     }
 
     bad_upload = client.post(
@@ -759,6 +777,67 @@ def test_http_errors_use_error_envelope(client) -> None:
     assert error["details"][0]["field"] == "file"
 
 
+def test_envelope_key_order_is_stable_for_success_and_errors(client) -> None:
+    ok = client.get("/api/v1/search", {"q": "no-such-item"})
+    assert ok.status_code == 200
+    ok_pairs = json.loads(ok.content, object_pairs_hook=list)
+    assert [key for key, _ in ok_pairs] == ["success", "data", "error", "meta"]
+
+    bad = client.get("/api/v1/search", {"q": ""})
+    assert bad.status_code == 422
+    bad_pairs = json.loads(bad.content, object_pairs_hook=list)
+    assert [key for key, _ in bad_pairs] == ["success", "data", "error", "meta"]
+    fields = dict(bad_pairs)
+    assert fields["success"] is False and fields["data"] is None
+    assert [key for key, _ in fields["error"]] == ["code", "message", "details"]
+    assert [key for key, _ in fields["meta"]] == []
+
+
+def test_every_api_endpoint_uses_the_envelope(client) -> None:
+    """Smoke-check each endpoint family returns success/data/error/meta."""
+    product = make_product("Envelope Rice", name_ne=None, aliases=[])
+    shop = make_shop("Envelope Shop")
+    make_price(shop, product, 100.0)
+
+    ok_responses = [
+        client.get("/api/v1/search", {"q": "envelope"}),
+        client.get("/api/v1/shops/nearby", {"lat": 27.67, "lng": 85.32}),
+        client.post(
+            "/api/v1/basket/optimize",
+            {
+                "user_lat": 27.67,
+                "user_lng": 85.32,
+                "travel_mode": "walking",
+                "items": [{"product_id": str(product.id), "qty": 1}],
+            },
+            format="json",
+        ),
+        client.post(
+            "/api/v1/shops",
+            {"name": "Envelope New", "lat": 27.67, "lng": 85.32},
+            format="json",
+        ),
+        client.post(
+            "/api/v1/prices/manual",
+            [
+                {
+                    "shop_id": str(shop.id),
+                    "product_id": str(product.id),
+                    "price_npr": 120.0,
+                    "source_type": "merchant_manual",
+                }
+            ],
+            format="json",
+        ),
+    ]
+    for response in ok_responses:
+        assert response.status_code in (200, 201), response.content
+        success_data(response)  # asserts the full envelope
+
+    # Health stays plain (the documented exception).
+    assert client.get("/health").json() == {"status": "ok"}
+
+
 def test_cors_preflight_allows_only_contract_headers(client) -> None:
     response = client.options(
         "/api/v1/search",
@@ -771,6 +850,7 @@ def test_cors_preflight_allows_only_contract_headers(client) -> None:
     allowed_headers = response["access-control-allow-headers"].lower()
     assert "content-type" in allowed_headers
     assert "x-admin-token" in allowed_headers
+    assert "idempotency-key" in allowed_headers
     assert "access-control-allow-credentials" not in response
     assert set(response["access-control-allow-methods"].replace(" ", "").split(",")) == {
         "GET",

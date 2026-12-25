@@ -14,6 +14,14 @@ from .base import env_bool, env_csv
 DEBUG = env_bool("DJANGO_DEBUG", True)
 ALLOWED_HOSTS = list(env_csv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1"))
 
+# Local development defaults to the eager relay: after each write transaction
+# the outbox is published inline, so runserver needs no Redis or Celery worker.
+# Export CELERY_TASK_ALWAYS_EAGER=false to enqueue to a real broker instead.
+CELERY_TASK_ALWAYS_EAGER = env_bool("CELERY_TASK_ALWAYS_EAGER", True)
+# Eager retries are followed inline by Celery; test.py forces propagate=True so
+# unexpected task errors surface there.
+CELERY_TASK_EAGER_PROPAGATES = env_bool("CELERY_TASK_EAGER_PROPAGATES", False)
+
 # Fail closed like production: insecure development behaviour is opt-in only.
 ALLOW_INSECURE_DEV = env_bool("ALLOW_INSECURE_DEV", False)
 

@@ -1,7 +1,9 @@
 """PII/PAN redaction for extracted text.
 
-Raw upload bytes are processed in memory by the inline extractor and are never
-written to disk or the database, so there is no temp upload file to purge.
+The request process decodes upload bytes in memory and redacts candidate
+strings before staging them on the pending job; raw bytes are never written to
+disk or the database, so there is no temp upload file to purge. The worker
+redacts again (idempotently) before persisting final items.
 """
 
 from __future__ import annotations

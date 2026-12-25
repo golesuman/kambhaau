@@ -274,6 +274,10 @@ class IngestionJob(models.Model):
     )
     # Redacted extractor output (list of item dicts). Raw upload bytes are never persisted.
     raw_extracted_json = models.JSONField(null=True, blank=True)
+    # Transient worker input: redacted, not-yet-validated candidate dicts staged
+    # by the request process. Never exposed by the API; cleared when the worker
+    # completes or fails the job.
+    pending_input_json = models.JSONField(null=True, blank=True)
     error_message = models.TextField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     completed_at = models.DateTimeField(null=True, blank=True)

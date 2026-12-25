@@ -1,4 +1,9 @@
-"""DRF views for the /api/v1 contract (sync; thin: validate -> managers/services -> serialize)."""
+"""DRF views for the /api/v1 contract (thin: validate -> managers/services -> serialize).
+
+Ingestion uploads create a job + outbox event in one transaction and return
+202; a worker completes extraction asynchronously. Protected writes accept an
+optional ``Idempotency-Key`` header via ``IdempotentWriteMixin``.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +11,7 @@ import uuid
 from typing import Any
 
 from django.conf import settings
+from django.db import DEFAULT_DB_ALIAS, router, transaction
 from rest_framework import status
 from rest_framework.exceptions import NotFound, UnsupportedMediaType
 from rest_framework.exceptions import ValidationError as DRFValidationError
@@ -16,6 +22,7 @@ from rest_framework.views import APIView
 
 from api.exceptions import PayloadTooLarge, UnprocessableEntity
 from api.permissions import RequireAdmin
+from api.responses import success
 from api.serializers import (
     BasketOptimizeRequestSerializer,
     BasketOptimizeResponseSerializer,
@@ -30,8 +37,18 @@ from api.serializers import (
     ShopCreateSerializer,
     ShopOutSerializer,
 )
-from catalog.models import CanonicalProduct, Shop, ShopPrice, User
-from services.ingest import ConfirmFieldError, ConfirmResolution, confirm_job, run_now
+from catalog.models import CanonicalProduct, IngestionJob, Shop, ShopPrice, User
+from idempotency.enums import IdempotencyScope
+from idempotency.mixins import IdempotentWriteMixin
+from outbox.enums import OutboxAggregateType, OutboxEventType
+from outbox.models import OutboxEvent
+from outbox.relay import schedule_outbox_dispatch
+from services.ingest import (
+    ConfirmFieldError,
+    ConfirmResolution,
+    confirm_job,
+    stage_candidates,
+)
 from services.job_store import InputType, create_job, get_job
 from services.optimizer import (
     BasketItemRequest,
@@ -73,7 +90,7 @@ class SearchView(APIView):
         cache_key = (q, lat, lng, radius_km, limit)
         cached = search_cache.get(cache_key)
         if cached is not None:
-            return Response(SearchResponseSerializer(cached).data)
+            return success(SearchResponseSerializer(cached).data)
 
         near_ids: list[Any] | None = None
         if lat is not None and lng is not None:
@@ -116,7 +133,7 @@ class SearchView(APIView):
             ),
         )
         search_cache.set(cache_key, response)
-        return Response(SearchResponseSerializer(response).data)
+        return success(SearchResponseSerializer(response).data)
 
 
 class NearbyShopsView(APIView):
@@ -127,11 +144,17 @@ class NearbyShopsView(APIView):
         shops = Shop.objects.active().nearby(
             params["lat"], params["lng"], params["radius_km"]
         )
-        return Response({"shops": ShopOutSerializer(shops, many=True).data})
+        return success({"shops": ShopOutSerializer(shops, many=True).data})
 
 
-class RegisterShopView(APIView):
+class RegisterShopView(IdempotentWriteMixin, APIView):
     permission_classes = [RequireAdmin]
+    idempotency_scope = IdempotencyScope.SHOPS_CREATE
+
+    def idempotency_payload(self, request: Any) -> Any:
+        serializer = ShopCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return serializer.validated_data
 
     def post(self, request: Any) -> Response:
         serializer = ShopCreateSerializer(data=request.data)
@@ -149,7 +172,7 @@ class RegisterShopView(APIView):
             lng=data["lng"],
             owner_id=owner_id,
         )
-        return Response(
+        return success(
             ShopOutSerializer(shop).data, status=status.HTTP_201_CREATED
         )
 
@@ -203,11 +226,17 @@ class OptimizeBasketView(APIView):
                 fallback_route,
                 staleness_days=settings.STALENESS_DAYS,
             )
-        return Response(BasketOptimizeResponseSerializer(result).data)
+        return success(BasketOptimizeResponseSerializer(result).data)
 
 
-class ManualPricesView(APIView):
+class ManualPricesView(IdempotentWriteMixin, APIView):
     permission_classes = [RequireAdmin]
+    idempotency_scope = IdempotencyScope.PRICES_MANUAL
+
+    def idempotency_payload(self, request: Any) -> Any:
+        serializer = ManualPriceEntrySerializer(data=request.data, many=True)
+        serializer.is_valid(raise_exception=True)
+        return serializer.validated_data
 
     def post(self, request: Any) -> Response:
         serializer = ManualPriceEntrySerializer(data=request.data, many=True)
@@ -224,7 +253,7 @@ class ManualPricesView(APIView):
         ]
         self._validate_references(entries)
         ids = ShopPrice.objects.bulk_upsert_with_history(entries)
-        return Response({"updated": len(ids), "price_ids": ids})
+        return success({"updated": len(ids), "price_ids": ids})
 
     @staticmethod
     def _validate_references(entries: list[dict[str, Any]]) -> None:
@@ -280,7 +309,7 @@ def _existing_shop_id(form_data: dict[str, Any]) -> str | None:
 def _accept_upload(
     request: Any,
     *,
-    input_type: InputType,
+    input_type: InputType | str,
     shop_id: str | None,
     allowed: frozenset[str],
 ) -> Response:
@@ -288,11 +317,28 @@ def _accept_upload(
     if upload is None:
         raise DRFValidationError({"file": "No file was submitted."})
     payload = _read_upload(upload, allowed)
-    # The job is DB-backed (visible to any worker). Raw bytes stay in this
-    # request only: they are never persisted and no temp file is written.
-    job = create_job(input_type=input_type, shop_id=shop_id)
-    run_now(job.id, payload)
-    return Response(
+    # Decode + pre-redact in request memory (raw bytes stay in this request
+    # only); the worker validates/matches the staged candidates later.
+    candidates = stage_candidates(payload)
+    write_db = router.db_for_write(IngestionJob) or DEFAULT_DB_ALIAS
+    with transaction.atomic(using=write_db):
+        job = create_job(
+            input_type=input_type,
+            shop_id=shop_id,
+            pending_input=candidates,
+            using=write_db,
+        )
+        OutboxEvent.objects.using(write_db).enqueue(
+            OutboxEventType.INGESTION_REQUESTED,
+            OutboxAggregateType.INGESTION_JOB,
+            job.id,
+            {"job_id": str(job.id)},
+            dedupe_key=f"ingestion.requested:{job.id}",
+        )
+    # Local/test eager mode runs one relay pass now; production rows stay
+    # pending for the relay service to publish to Celery.
+    schedule_outbox_dispatch()
+    return success(
         {"job_id": str(job.id), "status": "pending"},
         status=status.HTTP_202_ACCEPTED,
     )
@@ -306,7 +352,7 @@ class IngestVoiceView(APIView):
         form.is_valid(raise_exception=True)
         return _accept_upload(
             request,
-            input_type="voice",
+            input_type=InputType.VOICE,
             shop_id=_existing_shop_id(form.validated_data),
             allowed=settings.ALLOWED_AUDIO_TYPES,
         )
@@ -331,11 +377,17 @@ class IngestJobView(APIView):
         job = get_job(job_id)
         if job is None:
             raise NotFound("job not found")
-        return Response(IngestJobSerializer(job).data)
+        return success(IngestJobSerializer(job).data)
 
 
-class ConfirmIngestJobView(APIView):
+class ConfirmIngestJobView(IdempotentWriteMixin, APIView):
     permission_classes = [RequireAdmin]
+    idempotency_scope = IdempotencyScope.INGEST_CONFIRM
+
+    def idempotency_payload(self, request: Any) -> Any:
+        serializer = ConfirmRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return serializer.validated_data
 
     def post(self, request: Any, job_id: str) -> Response:
         serializer = ConfirmRequestSerializer(data=request.data)
@@ -370,4 +422,4 @@ class ConfirmIngestJobView(APIView):
             raise UnprocessableEntity(str(exc)) from exc
         except ValueError as exc:
             raise UnprocessableEntity(str(exc)) from exc
-        return Response(IngestJobSerializer(job).data)
+        return success(IngestJobSerializer(job).data)

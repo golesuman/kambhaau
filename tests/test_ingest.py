@@ -13,7 +13,7 @@ from catalog.managers import ShopPriceQuerySet, UserQuerySet
 from catalog.models import IngestionJob, PriceHistory, ShopPrice, User
 from services.ingest import ConfirmResolution, confirm_job
 from services.job_store import DEMO_USER_PHONE, JobStatus, get_job, items_from_job
-from tests.conftest import make_product, make_shop, make_user
+from tests.conftest import error_data, make_product, make_shop, make_user, success_data
 
 pytestmark = pytest.mark.django_db
 
@@ -87,8 +87,9 @@ def create_job(client, payload: bytes | None = None, *, shop_id: str | None = No
     shop_id = shop_id or str(make_shop("Ingest Shop").id)
     response = upload_voice(client, payload, shop_id=shop_id)
     assert response.status_code == 202
-    assert response.json()["status"] == "pending"
-    return response.json()["job_id"], shop_id
+    data = success_data(response)
+    assert data["status"] == "pending"
+    return data["job_id"], shop_id
 
 
 def _confirm_url(job_id: str) -> str:
@@ -115,7 +116,7 @@ def test_voice_job_persists_redacts_and_confirms(client) -> None:
 
     job_response = client.get(f"/api/v1/ingest/jobs/{job_id}")
     assert job_response.status_code == 200
-    payload = job_response.json()
+    payload = success_data(job_response)
     assert payload["job_id"] == job_id
     assert payload["input_type"] == "voice"
     assert payload["status"] == "needs_review"
@@ -135,7 +136,7 @@ def test_voice_job_persists_redacts_and_confirms(client) -> None:
         format="json",
     )
     assert confirm.status_code == 200
-    confirmed = confirm.json()
+    confirmed = success_data(confirm)
     assert confirmed["status"] == "completed"
     assert confirmed["items"][0]["needs_review"] is False
     assert confirmed["items"][0]["suggested_product_id"] == str(rice.id)
@@ -202,7 +203,7 @@ def test_auto_matched_job_still_needs_confirm_and_commits_once(client) -> None:
     # Pre-resolved items commit with an empty resolutions list.
     confirm = client.post(_confirm_url(job_id), {"resolutions": []}, format="json")
     assert confirm.status_code == 200
-    body = confirm.json()
+    body = success_data(confirm)
     assert body["status"] == "completed"
     assert body["items"][0]["needs_review"] is False
     assert body["items"][0]["suggested_product_id"] == str(rice.id)
@@ -222,8 +223,9 @@ def test_auto_matched_job_still_needs_confirm_and_commits_once(client) -> None:
         format="json",
     )
     assert replay.status_code == 200
-    assert replay.json()["status"] == "completed"
-    assert replay.json()["items"][0]["suggested_product_id"] == str(rice.id)
+    replay_data = success_data(replay)
+    assert replay_data["status"] == "completed"
+    assert replay_data["items"][0]["suggested_product_id"] == str(rice.id)
     assert ShopPrice.objects.count() == 1
     assert PriceHistory.objects.count() == 1
     assert ShopPrice.objects.get().product_id == rice.id
@@ -263,17 +265,17 @@ def test_upload_types_are_strict_outside_dev_mode(client, settings) -> None:
     settings.ALLOW_INSECURE_DEV = False
     json_upload = upload_voice(client, transcript())
     assert json_upload.status_code == 415
-    assert json_upload.json()["error"]["code"] == "unsupported_media_type"
+    assert error_data(json_upload)["code"] == "unsupported_media_type"
 
     audio_upload = upload_voice(
         client, b"not-json", content_type="audio/webm", name="note.webm"
     )
     assert audio_upload.status_code == 202  # allowed MIME; extraction then fails
-    assert get_job(audio_upload.json()["job_id"]).status == JobStatus.failed.value
+    assert get_job(success_data(audio_upload)["job_id"]).status == JobStatus.failed.value
 
     image_upload = upload_image(client, b"not-json", content_type="image/jpeg")
     assert image_upload.status_code == 202
-    assert get_job(image_upload.json()["job_id"]).status == JobStatus.failed.value
+    assert get_job(success_data(image_upload)["job_id"]).status == JobStatus.failed.value
 
     pdf_upload = upload_image(client, b"x", content_type="application/pdf", name="doc.pdf")
     assert pdf_upload.status_code == 415
@@ -287,7 +289,7 @@ def test_upload_size_limit_returns_413(client, settings) -> None:
     settings.MAX_UPLOAD_BYTES = 16
     response = upload_voice(client, b"x" * 100)
     assert response.status_code == 413
-    assert response.json()["error"]["code"] == "payload_too_large"
+    assert error_data(response)["code"] == "payload_too_large"
     assert ShopPrice.objects.count() == 0
 
 
@@ -297,7 +299,7 @@ def test_unknown_shop_id_is_rejected_with_422(client) -> None:
     missing_shop = str(new_uuid())
     response = upload_voice(client, transcript(), shop_id=missing_shop)
     assert response.status_code == 422
-    error = response.json()["error"]
+    error = error_data(response)
     assert error["code"] == "validation_failed"
     assert {"field": "shop_id", "reason": "shop not found"} in error["details"]
 
@@ -305,7 +307,7 @@ def test_unknown_shop_id_is_rejected_with_422(client) -> None:
         client, b"x", content_type="image/jpeg", shop_id=missing_shop
     )
     assert image_response.status_code == 422
-    assert image_response.json()["error"]["details"][0]["field"] == "shop_id"
+    assert error_data(image_response)["details"][0]["field"] == "shop_id"
 
 
 def test_confirm_rejects_wrong_state_and_out_of_range_index(client) -> None:
@@ -319,7 +321,7 @@ def test_confirm_rejects_wrong_state_and_out_of_range_index(client) -> None:
     job.save(update_fields=["status"])
     pending = client.post(_confirm_url(job_id), valid, format="json")
     assert pending.status_code == 422
-    assert pending.json()["error"]["code"] == "validation_failed"
+    assert error_data(pending)["code"] == "validation_failed"
 
     job.status = JobStatus.failed.value
     job.save(update_fields=["status"])
@@ -561,7 +563,7 @@ def test_confirm_unknown_canonical_product_id_returns_422_without_writes(client)
     )
 
     assert response.status_code == 422
-    error = response.json()["error"]
+    error = error_data(response)
     assert error["code"] == "validation_failed"
     assert {"field": "canonical_product_id", "reason": "product not found"} in error[
         "details"
@@ -577,7 +579,7 @@ def test_confirm_requires_shop_id(client) -> None:
     rice = make_product("Jeera Masino Rice", aliases=[])
     response = upload_voice(client, transcript())  # no shop_id submitted
     assert response.status_code == 202
-    job_id = response.json()["job_id"]
+    job_id = success_data(response)["job_id"]
     assert get_job(job_id).shop_id is None
 
     confirm = client.post(
@@ -586,7 +588,7 @@ def test_confirm_requires_shop_id(client) -> None:
         format="json",
     )
     assert confirm.status_code == 422
-    error = confirm.json()["error"]
+    error = error_data(confirm)
     assert error["code"] == "validation_failed"
     assert "shop_id" in error["message"]
     assert ShopPrice.objects.count() == 0
@@ -597,7 +599,7 @@ def test_confirm_with_payload_shop_id_commits_shopless_job(client) -> None:
     shop = make_shop("Chosen Shop")
     response = upload_voice(client, transcript())  # no shop_id submitted
     assert response.status_code == 202
-    job_id = response.json()["job_id"]
+    job_id = success_data(response)["job_id"]
     assert get_job(job_id).shop_id is None
 
     confirm = client.post(
@@ -611,7 +613,7 @@ def test_confirm_with_payload_shop_id_commits_shopless_job(client) -> None:
         format="json",
     )
     assert confirm.status_code == 200
-    assert confirm.json()["status"] == "completed"
+    assert success_data(confirm)["status"] == "completed"
     saved = ShopPrice.objects.get()
     assert saved.shop_id == shop.id
     job = get_job(job_id)
@@ -626,7 +628,7 @@ def test_confirm_payload_shop_id_validation(client) -> None:
 
     # Job without shop + unknown payload shop_id -> field-level 422.
     response = upload_voice(client, transcript())
-    job_no_shop = response.json()["job_id"]
+    job_no_shop = success_data(response)["job_id"]
     unknown = client.post(
         _confirm_url(job_no_shop),
         {
@@ -638,7 +640,7 @@ def test_confirm_payload_shop_id_validation(client) -> None:
         format="json",
     )
     assert unknown.status_code == 422
-    error = unknown.json()["error"]
+    error = error_data(unknown)
     assert error["code"] == "validation_failed"
     assert {"field": "shop_id", "reason": "shop not found"} in error["details"]
     assert ShopPrice.objects.count() == 0
@@ -656,8 +658,8 @@ def test_confirm_payload_shop_id_validation(client) -> None:
         format="json",
     )
     assert mismatch.status_code == 422
-    assert mismatch.json()["error"]["code"] == "validation_failed"
-    assert "does not match" in mismatch.json()["error"]["message"]
+    assert error_data(mismatch)["code"] == "validation_failed"
+    assert "does not match" in error_data(mismatch)["message"]
     assert ShopPrice.objects.count() == 0
     assert get_job(job_id).committed_at is None
 
@@ -690,7 +692,7 @@ def test_confirm_completed_job_is_a_noop_and_empty_job_never_bumps_trust(client)
         _confirm_url(completed_id), {"resolutions": [resolution]}, format="json"
     )
     assert replay.status_code == 200
-    assert replay.json()["status"] == "completed"
+    assert success_data(replay)["status"] == "completed"
     assert ShopPrice.objects.count() == 0
 
     empty_id, _ = create_job(client, transcript())
@@ -788,14 +790,14 @@ def test_confirm_source_type_follows_input_type(
             client, transcript(), input_type=input_type, shop_id=str(shop.id)
         )
     assert response.status_code == 202
-    job_id = response.json()["job_id"]
+    job_id = success_data(response)["job_id"]
     confirm = client.post(
         _confirm_url(job_id),
         {"resolutions": [{"item_index": 0, "canonical_product_id": str(rice.id)}]},
         format="json",
     )
     assert confirm.status_code == 200
-    assert confirm.json()["status"] == "completed"
+    assert success_data(confirm)["status"] == "completed"
     assert ShopPrice.objects.count() == 1
     assert ShopPrice.objects.get().source_type == expected_source
 
@@ -805,7 +807,7 @@ def test_image_input_type_defaults_to_receipt_photo(client) -> None:
     shop = make_shop("Ingest Shop")
     response = upload_image(client, transcript(), shop_id=str(shop.id))
     assert response.status_code == 202
-    job_id = response.json()["job_id"]
+    job_id = success_data(response)["job_id"]
     assert get_job(job_id).input_type == "receipt_photo"
     assert (
         client.post(
@@ -821,7 +823,7 @@ def test_image_input_type_defaults_to_receipt_photo(client) -> None:
 def test_image_input_type_rejects_non_photo_values(client) -> None:
     response = upload_image(client, transcript(), input_type="voice")
     assert response.status_code == 422
-    assert response.json()["error"]["code"] == "validation_failed"
+    assert error_data(response)["code"] == "validation_failed"
 
 
 def test_confirm_requires_admin_token_outside_dev_mode(client, settings) -> None:
@@ -834,14 +836,14 @@ def test_confirm_requires_admin_token_outside_dev_mode(client, settings) -> None
     settings.ADMIN_TOKEN = ""
     denied = client.post(_confirm_url(job_id), body, format="json")
     assert denied.status_code == 503
-    assert denied.json()["error"]["code"] == "service_unavailable"
+    assert error_data(denied)["code"] == "service_unavailable"
 
     settings.ADMIN_TOKEN = "secret"
     wrong = client.post(
         _confirm_url(job_id), body, format="json", headers={"X-Admin-Token": "wrong"}
     )
     assert wrong.status_code == 403
-    assert wrong.json()["error"]["code"] == "forbidden"
+    assert error_data(wrong)["code"] == "forbidden"
 
     ok = client.post(
         _confirm_url(job_id), body, format="json", headers={"X-Admin-Token": "secret"}
@@ -852,13 +854,13 @@ def test_confirm_requires_admin_token_outside_dev_mode(client, settings) -> None
 def test_unknown_job_is_404_and_wrong_upload_type_is_415(client) -> None:
     response = client.get("/api/v1/ingest/jobs/missing")
     assert response.status_code == 404
-    assert response.json()["error"]["code"] == "not_found"
+    assert error_data(response)["code"] == "not_found"
 
     confirm = client.post(
         "/api/v1/ingest/jobs/missing/confirm", {"resolutions": []}, format="json"
     )
     assert confirm.status_code == 404
-    assert confirm.json()["error"]["code"] == "not_found"
+    assert error_data(confirm)["code"] == "not_found"
 
     wrong = upload_voice(client, b"text", content_type="text/plain", name="bad.txt")
     assert wrong.status_code == 415

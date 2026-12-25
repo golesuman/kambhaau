@@ -9,7 +9,7 @@ deployment with GitHub Actions CI/deploy workflows:
 - `scripts/server-bootstrap.sh` — one-time, idempotent server bootstrap (owner-run)
 - `scripts/deploy.sh` — idempotent server-side deploy
 - `Dockerfile`, `docker-compose.yml`, `Caddyfile`, `ops/postgres/*`
-- `.env.example`, `.env.production.example`
+- `.env.example`, `.env.production.example` (background processing + idempotency knobs included)
 
 > **Nothing was hosted, pushed, or SSHed when this repository was prepared.**
 > Every command below is written for the owner to run.
@@ -94,6 +94,13 @@ Edit `/opt/kambhaau-django/.env` and set at least:
   manager; the `CHANGE-ME` prefix is rejected by production settings if left in)
 - optional: `ENABLE_REPLICA=1` and `POSTGRES_REPLICA_HOST=postgres-replica` for
   the demo read replica (see "Read replica operations" below)
+- background defaults from `.env.production.example` work unchanged in Compose:
+  `CELERY_BROKER_URL=redis://redis:6379/1`, `CELERY_TASK_ALWAYS_EAGER=false`,
+  `CELERY_WORKER_CONCURRENCY=2`, `OUTBOX_*` retry/retention knobs,
+  `INGEST_STUCK_MINUTES=15`, `IDEMPOTENCY_TTL_HOURS=24`,
+  `IDEMPOTENCY_LOCK_TIMEOUT_SECONDS=60`. To use RabbitMQ instead of Redis as the
+  Celery broker set `CELERY_BROKER_URL=amqp://<user>:<password>@<host>:5672//`
+  (see "Background processing: worker, beat and relay" below)
 
 `chmod 600 .env` (bootstrap already does this before filling secrets). The file
 is gitignored and untracked, so checking out a deploy SHA never touches it.
@@ -215,8 +222,11 @@ ignored, so it is untouched by checkout.
    when `ENABLE_REPLICA=1`).
 3. `docker compose run --rm web python manage.py migrate --noinput` — primary
    only (`default`); the replica receives schema through WAL replay.
-4. `docker compose up -d --build` for the remaining services (`web`; `caddy` if
-   started separately with its profile).
+4. `docker compose up -d --build` for the remaining default services: `web`,
+   `worker`, `beat` and `relay` (`caddy` is started separately with its profile).
+   The three background services reuse the web image, override the entrypoint so
+   they never migrate or rebuild indexes, publish no ports, and wait for `web`
+   to be healthy plus Redis to be healthy.
 5. `docker compose ps`, then a loopback `/health` probe on `127.0.0.1:${WEB_HOST_PORT}`
    with `X-Forwarded-Proto: https` (expects HTTP 200; prints `web` logs on failure).
 6. When `ENABLE_REPLICA=1`, queries
@@ -231,30 +241,138 @@ curl -fsS https://<your.domain>/health          # {"status":"ok"} through Caddy
 curl -fsS http://127.0.0.1:8000/health \
   -H 'X-Forwarded-Proto: https'                 # loopback probe on the server
 cd /opt/kambhaau-django
-docker compose ps
+docker compose ps                 # web, worker, beat, relay (+ postgres-primary, redis) running
 docker compose logs --tail=100 web
+docker compose logs --tail=100 worker relay beat
 docker compose exec web python manage.py seed_staples --dry-run   # 150 / 10 / 1500
 docker compose exec web python manage.py seed_staples             # load pilot data
+# Optional background smoke checks:
+docker compose exec worker celery -A config inspect ping
+docker compose exec relay python manage.py publish_outbox         # one pass; prints claimed/published/retried/failed
 ```
+
+All `/api/v1/*` responses use the envelope `{"success", "data", "error", "meta"}`
+(errors put `{code, message, details}` under `error`); `GET /health` stays plain
+`{"status":"ok"}` so the probes above and Docker healthchecks are unaffected.
 
 Real-PostgreSQL integration tests (not run by deploy or CI) cover the
 PostgreSQL-only paths and the streaming replica; see the README section
 "PostgreSQL integration tests (opt-in, not run by default)" for the env vars and
 commands.
 
-### Scheduled ingestion-job cleanup
+## Background processing: worker, beat and relay
 
-`purge_ingest_jobs` marks stale `pending`/`processing` jobs failed, deletes
-failed/completed jobs older than `--older-than-days` (default 14), and deletes
-`needs_review` jobs older than `--needs-review-days` (default 30). Completed
-jobs' committed prices remain in `shop_prices`/`price_history`. Run it daily from
-cron (or a systemd timer) as the deploy user:
+The default Compose stack runs three long-lived background services alongside
+`web` (all built from the same `Dockerfile` image, non-root `app` user, same
+`x-app-env`):
 
-```cron
-0 3 * * * cd /opt/kambhaau-django && docker compose exec -T web python manage.py purge_ingest_jobs --older-than-days 14 --needs-review-days 30 >> /var/log/kambhaau-purge.log 2>&1
+| Service | Entrypoint / command | Role | Healthcheck |
+| --- | --- | --- | --- |
+| `worker` | `/opt/venv/bin/celery -A config worker -l info -Q ingest,indexing,maintenance --concurrency=${CELERY_WORKER_CONCURRENCY:-2}` | runs `process_ingestion`, `sync_shop_geo`, `purge_ingest_jobs_task`, `purge_outbox_task`, `purge_idempotency_task` | disabled (no HTTP port) |
+| `beat` | `/opt/venv/bin/celery -A config beat -l info` | schedules the maintenance tasks (UTC) from `CELERY_BEAT_SCHEDULE` | disabled |
+| `relay` | `/opt/venv/bin/python manage.py publish_outbox --loop --interval ${OUTBOX_POLL_INTERVAL_SECONDS:-1} --batch-size ${OUTBOX_BATCH_SIZE:-100}` | claims committed `outbox_events` rows and dispatches Celery tasks; survives transient errors; exits cleanly on SIGTERM/SIGINT | disabled |
+
+- They `depends_on` `web` with `condition: service_healthy` (so migrations and
+  index warm-up from `web`'s entrypoint have completed) and `redis` with
+  `condition: service_healthy`. No background service publishes a port and all
+  use `restart: unless-stopped`.
+- `worker`, `beat` and `relay` override the image entrypoint, so they do **not**
+  run migrations or rebuild derived read indexes (only `web` does that).
+- `web` runs with `CELERY_TASK_ALWAYS_EAGER=false` in Compose; local non-Docker
+  development defaults to eager and needs no broker/worker.
+
+| Knob | Compose/default | Purpose |
+| --- | --- | --- |
+| `CELERY_BROKER_URL` | `redis://redis:6379/1` | broker URL; Redis DB 1 is separate from the optional GEO index DB 0 |
+| `CELERY_RESULT_BACKEND` | empty → `None` | results are ignored (`CELERY_TASK_IGNORE_RESULT=True`) |
+| `CELERY_TASK_ALWAYS_EAGER` | `false` (Compose/production), `true` in local/test | local/test inline dispatch via the eager relay |
+| `CELERY_WORKER_CONCURRENCY` | `2` | worker child processes (`--concurrency`) |
+| `OUTBOX_MAX_ATTEMPTS` | `5` | dispatch failures before dead-letter (`failed_at`) |
+| `OUTBOX_CLAIM_TIMEOUT_SECONDS` | `60` | relay claim lease; expiry lets another relay reclaim after a crash |
+| `OUTBOX_POLL_INTERVAL_SECONDS` | `1` | `publish_outbox --loop` poll interval |
+| `OUTBOX_BATCH_SIZE` | `100` | max rows claimed per relay pass |
+| `OUTBOX_MAX_BACKOFF_SECONDS` | `3600` | cap for `2^attempts` retry backoff |
+| `OUTBOX_RETENTION_DAYS` | `7` | delete published rows older than this (by `created_at`) |
+| `OUTBOX_FAILED_RETENTION_DAYS` | `30` | delete dead-lettered rows older than this (by `created_at`) |
+| `INGEST_STUCK_MINUTES` | `15` | `processing` ingestion jobs older than this are failed by retention |
+| `IDEMPOTENCY_TTL_HOURS` | `24` | replay window / `expires_at` for `Idempotency-Key` records |
+| `IDEMPOTENCY_LOCK_TIMEOUT_SECONDS` | `60` | fresh in-progress lease window before stale takeover |
+
+### Swapping to RabbitMQ (no code changes)
+
+Redis is the shipped default broker because Compose already runs Redis. To use
+RabbitMQ instead:
+
+1. Provision RabbitMQ (managed service or your own broker container; Compose
+   does not ship a `rabbitmq` service). Create a vhost/user with permissions
+   for the queues `ingest`, `indexing`, `maintenance`.
+2. Set in `.env`:
+   `CELERY_BROKER_URL=amqp://<user>:<password>@<rabbitmq-host>:5672//`
+   (the double slash is the default vhost; use `/vhost` for a named vhost).
+   Leave `CELERY_RESULT_BACKEND` empty (results are ignored).
+3. Redeploy/restart `web`, `worker`, `beat` and `relay` so all processes read
+   the same broker URL (`docker compose up -d --force-recreate web worker beat relay`
+   or the normal deploy). The Redis-only `visibility_timeout` transport option is
+   automatically omitted for AMQP URLs; RabbitMQ uses native per-message acks.
+4. Redis can remain for the optional Redis GEO read index (`GEO_BACKEND=redis`);
+   Compose `web`/background services still `depends_on` Redis health, so leave
+   the `redis` service running (or edit Compose if you remove the GEO option
+   entirely). Stop/redirect the old Redis DB 1 only after the queues are drained.
+
+`CELERY_BROKER_URL` accepts any Kombu/Celery broker URL, so no application code
+changes are needed. DLQ/retry semantics are owned by the outbox (`failed_at`,
+`attempts`, `available_at`), not broker-specific features.
+
+### Scheduled retention (Celery beat)
+
+The beat schedule runs in UTC (`CELERY_TIMEZONE="UTC"`); the management commands
+remain runnable manually.
+
+| Beat entry | Schedule | Task | What it does |
+| --- | --- | --- | --- |
+| `purge-ingest-jobs-daily` | daily 03:00 | `services.tasks.purge_ingest_jobs_task` | marks `pending` jobs older than 14 days failed; marks `processing` jobs older than `INGEST_STUCK_MINUTES` (15) failed; deletes failed/completed jobs older than 14 days (`created_at`) and `needs_review` jobs older than 30 days; committed prices/history stay in `shop_prices`/`price_history` |
+| `purge-outbox-daily` | daily 03:15 | `services.tasks.purge_outbox_task` | deletes published outbox rows older than `OUTBOX_RETENTION_DAYS` (7) and dead-lettered rows (`failed_at` set) older than `OUTBOX_FAILED_RETENTION_DAYS` (30); pending/retrying rows are never deleted |
+| `purge-idempotency-hourly` | hourly at :30 | `services.tasks.purge_idempotency_task` | deletes `idempotency_records` past `expires_at` |
+
+Manual fallback (idempotent; an immediate re-run reports zeros):
+
+```sh
+docker compose exec -T web python manage.py purge_ingest_jobs --older-than-days 14 --needs-review-days 30
+# optional override of the stuck-processing window:
+docker compose exec -T web python manage.py purge_ingest_jobs --stuck-minutes 15
 ```
 
-The command is idempotent; an immediate re-run reports zeros and writes nothing.
+No host cron entry is required while `beat` and `worker` are running; if you
+disable them, schedule the commands from cron/systemd instead.
+
+### Idempotency-Key operations
+
+`POST /api/v1/prices/manual`, `POST /api/v1/shops` and
+`POST /api/v1/ingest/jobs/{id}/confirm` accept an optional `Idempotency-Key`
+(1–255 chars `[A-Za-z0-9._:-]`) and replay a completed 2xx response with
+`Idempotency-Replayed: true`; a different request under the same key returns
+`409 idempotency_conflict`, a fresh in-flight lease returns
+`409 idempotency_in_progress`. Rows live in `idempotency_records` on the primary
+and are purged hourly by beat after `IDEMPOTENCY_TTL_HOURS` (24). `GET`/search/
+nearby/basket and multipart uploads are not wrapped. No payments/orders/stock
+features exist; the mechanism is the reusable retry-safety primitive for future
+important transactions.
+
+### Background processing troubleshooting
+
+| Symptom | Likely cause / fix |
+| --- | --- |
+| `worker`/`beat`/`relay` not running or restarting | `docker compose ps`; `docker compose logs --tail=100 worker beat relay`; they wait for `web` healthy (check `web` migration/health logs) and `redis` healthy; missing required env (`DJANGO_SECRET_KEY`, `ADMIN_TOKEN`, `POSTGRES_PASSWORD`) fails production settings fast |
+| Uploads/registrations stay `pending` in Compose (`CELERY_TASK_ALWAYS_EAGER=false`) | inspect relay logs; `docker compose exec relay python manage.py publish_outbox` runs one pass and prints counts; check `outbox_events` backlog (query below) and broker connectivity (`docker compose exec worker celery -A config inspect ping`) |
+| Broker down / connection errors | relay logs `outbox.dispatch_failed ... error=OperationalError/ConnectionError`; rows stay pending and retry with `2^attempts` backoff up to `OUTBOX_MAX_ATTEMPTS` then get `failed_at`; fix Redis/RabbitMQ, then rows with `failed_at` need manual re-enqueue or replay (dead-lettered rows are retained 30 days). `worker` logs connection errors until broker recovers |
+| Outbox backlog query | `docker compose exec postgres-primary sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT event_type, count(*) , min(created_at), min(available_at) FROM outbox_events WHERE published_at IS NULL AND failed_at IS NULL GROUP BY event_type;"'` |
+| Failed (dead-lettered) outbox rows | `... -c "SELECT id, event_type, aggregate_id, attempts, failed_at, left(last_error, 200) AS error FROM outbox_events WHERE failed_at IS NOT NULL ORDER BY failed_at DESC LIMIT 20;"` — fix the cause, then re-enqueue via a new event/row (or clear `failed_at`/`attempts`/`claimed_at` deliberately) |
+| Stuck ingestion jobs | workers re-run `processing` jobs on redelivery; if a job stays `processing`, `docker compose exec worker celery -A config inspect active` / `reserved`; retention marks `processing` jobs older than `INGEST_STUCK_MINUTES` failed on the next `purge_ingest_jobs_task`, and `docker compose exec web python manage.py purge_ingest_jobs` runs it now. Non-terminal `pending` jobs waiting on outbox show in the outbox backlog query |
+| Celery ping fails / no workers respond | `docker compose exec worker celery -A config inspect ping`; verify `CELERY_BROKER_URL` matches on `worker`, `beat`, `relay`, `web`; verify worker queue list includes `ingest,indexing,maintenance`; `docker compose logs worker` |
+| Idempotent retry returns 409 `idempotency_conflict` | same `Idempotency-Key` was sent with a different path/body; use a new key for a genuinely different request or fix the client payload |
+| Idempotent retry returns 409 `idempotency_in_progress` | another request with the same key is still inside the lock window (`IDEMPOTENCY_LOCK_TIMEOUT_SECONDS`, 60 s); wait/retry, or after timeout the same request takes over the stale lease. Inspect `idempotency_records` rows for `scope,key,status,updated_at` if needed; expired rows are purged hourly |
+| Migrations after upgrade | `web` entrypoint runs `migrate`; new migrations are additive (`catalog/0003` adds nullable `pending_input_json`; `outbox/0001` and `idempotency/0001` create tables). Verify with `docker compose exec web python manage.py showmigrations outbox idempotency catalog` |
+
 
 ## 9. Rollback
 
@@ -275,7 +393,12 @@ The command is idempotent; an immediate re-run reports zeros and writes nothing.
   instead (detached HEAD is expected and not an error).
 - Database: migrations are forward-only in production. `0002_postgres_objects`
   has a vendor-guarded reverse, but reversing a migration that dropped/rewrote
-  data is risky — prefer a forward fix migration. Take a `pg_dump` backup before
+  data is risky — prefer a forward fix migration. The outbox/Celery/idempotency
+  migrations are additive (`catalog/0003_ingestionjob_pending_input_json`,
+  `outbox/0001_initial`, `idempotency/0001_initial`); rolling back the app code
+  leaves those nullable/new tables harmless (old code ignores them), and the
+  unknown migration rows are simply unused. Back up with `pg_dump` before risky
+  releases as below. Take a `pg_dump` backup before
   risky releases:
 
   ```sh

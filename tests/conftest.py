@@ -186,3 +186,53 @@ def now() -> datetime:
 @pytest.fixture
 def client() -> APIClient:
     return APIClient()
+
+
+# --- Uniform /api/v1 response envelope helpers ------------------------------
+ENVELOPE_KEYS = {"success", "data", "error", "meta"}
+
+
+def envelope(response) -> dict:
+    """Assert the four-key envelope shape and return the parsed payload."""
+    payload = response.json()
+    assert isinstance(payload, dict), payload
+    assert set(payload) == ENVELOPE_KEYS, payload
+    assert isinstance(payload["meta"], dict)
+    if payload["success"] is True:
+        assert payload["error"] is None
+        assert "data" in payload
+    else:
+        assert payload["success"] is False
+        assert payload["data"] is None
+        error = payload["error"]
+        assert isinstance(error, dict) and set(error) == {"code", "message", "details"}
+        assert isinstance(error["code"], str) and error["code"]
+        assert isinstance(error["message"], str) and error["message"]
+        assert isinstance(error["details"], list)
+        assert all(
+            isinstance(detail, dict) and set(detail) == {"field", "reason"}
+            for detail in error["details"]
+        )
+    return payload
+
+
+def success_data(response, *, status_code: int | None = None):
+    """Return ``data`` after asserting a success envelope (and optional status)."""
+    if status_code is not None:
+        assert response.status_code == status_code, response.content
+    payload = envelope(response)
+    assert payload["success"] is True, payload
+    assert payload["error"] is None
+    assert payload["meta"] == {}
+    return payload["data"]
+
+
+def error_data(response, *, status_code: int | None = None) -> dict:
+    """Return ``error`` after asserting an error envelope (and optional status)."""
+    if status_code is not None:
+        assert response.status_code == status_code, response.content
+    payload = envelope(response)
+    assert payload["success"] is False
+    assert payload["data"] is None
+    assert payload["meta"] == {}
+    return payload["error"]

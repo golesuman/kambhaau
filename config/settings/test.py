@@ -41,6 +41,25 @@ ALLOWED_IMAGE_TYPES = frozenset(
 )
 CORS_ALLOWED_ORIGINS = ["http://localhost:5173"]
 
+# Background work runs eagerly in tests: the post-transaction eager relay
+# executes tasks inline (no broker, Redis or worker) and task exceptions surface.
+CELERY_BROKER_URL = "memory://"
+CELERY_RESULT_BACKEND = None
+CELERY_TASK_IGNORE_RESULT = True
+CELERY_TASK_ALWAYS_EAGER = True
+CELERY_TASK_EAGER_PROPAGATES = True
+CELERY_BROKER_TRANSPORT_OPTIONS = {}
+OUTBOX_MAX_ATTEMPTS = 5
+OUTBOX_CLAIM_TIMEOUT_SECONDS = 60
+OUTBOX_POLL_INTERVAL_SECONDS = 1.0
+OUTBOX_BATCH_SIZE = 100
+OUTBOX_MAX_BACKOFF_SECONDS = 3600
+OUTBOX_RETENTION_DAYS = 7
+OUTBOX_FAILED_RETENTION_DAYS = 30
+INGEST_STUCK_MINUTES = 15
+IDEMPOTENCY_TTL_HOURS = 24
+IDEMPOTENCY_LOCK_TIMEOUT_SECONDS = 60
+
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,

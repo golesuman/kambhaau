@@ -1,14 +1,18 @@
-"""Multimodal ingestion with a deterministic local extractor (sync, inline).
+"""Multimodal ingestion with a deterministic local extractor (staged -> worker).
 
-Jobs are persisted through the ``IngestionJob`` model (see ``services.job_store``)
-so any Gunicorn worker can read or confirm them. Extraction runs inline on the
-request's in-memory upload bytes; raw bytes are never persisted or written to
-disk. Live Gemini/Whisper adapters are enabled by env keys in a later phase.
+The request process reads the upload into memory, decodes it with the
+deterministic JSON/transcript extractor and stages **redacted** candidate dicts
+on the pending ``IngestionJob`` (``pending_input_json``) next to the outbox
+event. Raw upload bytes are never persisted or written to disk. The Celery
+worker then validates candidates, matches the catalog and persists final
+redacted items in ``raw_extracted_json``. Confirmation stays synchronous and
+transactional (``confirm_job``). Live Gemini/Whisper adapters are future work.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import math
 import uuid
 from collections.abc import Mapping, Sequence
@@ -17,7 +21,9 @@ from typing import Any
 
 from services.job_store import (
     IngestItem,
+    InputType,
     JobStatus,
+    SourceType,
     get_demo_user,
     get_job,
     items_from_job,
@@ -26,11 +32,13 @@ from services.job_store import (
 from services.matcher import MATCH_THRESHOLD, resolve_product
 from services.privacy import redact_pii
 
+logger = logging.getLogger(__name__)
+
 _SOURCE_BY_INPUT = {
-    "voice": "merchant_voice",
-    "receipt_photo": "crowd_receipt",
-    "shelf_photo": "merchant_ocr",
-    "shopping_list_photo": "crowd_manual",
+    InputType.VOICE.value: SourceType.MERCHANT_VOICE,
+    InputType.RECEIPT_PHOTO.value: SourceType.CROWD_RECEIPT,
+    InputType.SHELF_PHOTO.value: SourceType.MERCHANT_OCR,
+    InputType.SHOPPING_LIST_PHOTO.value: SourceType.CROWD_MANUAL,
 }
 
 
@@ -114,6 +122,8 @@ def _number(value: Any, key: str) -> float:
 
 def _parse_extracted_item(raw: Mapping[str, Any]) -> ExtractedItem:
     """Port of the Pydantic ``ExtractedItem`` validation; unknown keys ignored."""
+    if not isinstance(raw, Mapping):
+        raise ValueError("extracted item must be an object")
     raw_name = _required_str(raw, "raw_name")
     normalized_name = _optional_str(raw, "normalized_name")
     brand = _optional_str(raw, "brand")
@@ -142,79 +152,218 @@ def _parse_extracted_item(raw: Mapping[str, Any]) -> ExtractedItem:
     )
 
 
-def _save_failure(job: Any, message: str) -> None:
-    job.raw_extracted_json = []
-    job.status = JobStatus.failed.value
-    job.error_message = message
-    job.save(update_fields=["raw_extracted_json", "status", "error_message"])
+# Candidate keys the worker understands; unknown client keys are dropped at
+# staging time (they were ignored by validation before, and dropping them keeps
+# the staged row bounded to what processing can use).
+_STAGED_INPUT_KEYS = (
+    "raw_name",
+    "normalized_name",
+    "brand",
+    "unit_value",
+    "unit_type",
+    "qty",
+    "price_npr",
+)
 
 
-def process_job(job_id: str, payload: bytes) -> Any:
-    """Extract, redact and resolve a job's in-memory payload; persist items.
+def _redact_value(value: Any) -> Any:
+    """Recursively redact strings in a staged JSON value before persistence."""
+    if isinstance(value, str):
+        return redact_pii(value)
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact_value(item) for key, item in value.items()}
+    return value
 
-    Every non-failed job ends in ``needs_review`` even when all items
-    auto-matched: items are pre-resolved but prices are only written by
-    confirmation (``committed_at`` marks the one-time commit).
+
+def stage_candidates(payload: bytes) -> list[dict[str, Any]]:
+    """Decode and pre-redact candidate items in the request process.
+
+    The deterministic extractor only needs the in-memory upload bytes, which
+    never leave the request or get stored; so decoding happens here. Every
+    string value is redacted before the candidates are staged on the job row,
+    and only known keys are kept. Structural validation, PII redaction (again,
+    idempotently), catalog matching and persistence all run in the worker.
+    """
+    staged: list[dict[str, Any]] = []
+    for raw in extract_candidates(payload):
+        staged.append(
+            {
+                key: _redact_value(raw[key])
+                for key in _STAGED_INPUT_KEYS
+                if key in raw
+            }
+        )
+    return staged
+
+
+def _build_items(raw_items: Sequence[Mapping[str, Any]]) -> list[IngestItem]:
+    """Validate staged candidates, match the catalog and build output items.
+
+    Raises ``ValueError`` for invalid client input (a permanent job failure);
+    database errors propagate so the worker task can retry.
     """
     from catalog.models import CanonicalProduct
 
-    job = get_job(job_id)
-    if job is None:
-        return None
-    job.status = JobStatus.processing.value
-    job.error_message = None
-    job.save(update_fields=["status", "error_message"])
-    try:
-        raw_items = extract_candidates(payload)
-        if not raw_items:
-            _save_failure(job, "extraction produced no line items")
-            return job
-        products = (
-            CanonicalProduct.objects.all()
-            .order_by("name_en")[:500]
-            .execute_or_fallback()
+    products = (
+        CanonicalProduct.objects.all().order_by("name_en")[:500].execute_or_fallback()
+    )
+    candidates = [
+        (
+            str(product.id),
+            f"{product.name_en} {float(product.unit_value)} {product.unit_type}",
         )
-        candidates = [
-            (
-                str(product.id),
-                f"{product.name_en} {float(product.unit_value)} {product.unit_type}",
+        for product in products
+    ]
+    items: list[IngestItem] = []
+    for raw in raw_items:
+        extracted = _parse_extracted_item(raw)
+        normalized = extracted.normalized_name or extracted.raw_name
+        product_id, similarity = resolve_product(candidates, normalized)
+        # Never trust a confidence supplied by the client: an auto-match is a
+        # confident exact decision, otherwise expose the raw match score.
+        confidence = (
+            1.0
+            if product_id is not None and similarity >= MATCH_THRESHOLD
+            else round(similarity, 3)
+        )
+        items.append(
+            IngestItem(
+                raw_name=redact_pii(extracted.raw_name),
+                normalized_name=redact_pii(normalized),
+                brand=redact_pii(extracted.brand) if extracted.brand else None,
+                unit_value=extracted.unit_value,
+                unit_type=extracted.unit_type,
+                qty=extracted.qty,
+                price_npr=extracted.price_npr,
+                suggested_product_id=product_id,
+                similarity=round(similarity, 3),
+                confidence=confidence,
+                needs_review=product_id is None,
             )
-            for product in products
-        ]
-        items: list[IngestItem] = []
-        for raw in raw_items:
-            extracted = _parse_extracted_item(raw)
-            normalized = extracted.normalized_name or extracted.raw_name
-            product_id, similarity = resolve_product(candidates, normalized)
-            # Never trust a confidence supplied by the client: an auto-match is a
-            # confident exact decision, otherwise expose the raw match score.
-            confidence = (
-                1.0
-                if product_id is not None and similarity >= MATCH_THRESHOLD
-                else round(similarity, 3)
-            )
-            items.append(
-                IngestItem(
-                    raw_name=redact_pii(extracted.raw_name),
-                    normalized_name=redact_pii(normalized),
-                    brand=redact_pii(extracted.brand) if extracted.brand else None,
-                    unit_value=extracted.unit_value,
-                    unit_type=extracted.unit_type,
-                    qty=extracted.qty,
-                    price_npr=extracted.price_npr,
-                    suggested_product_id=product_id,
-                    similarity=round(similarity, 3),
-                    confidence=confidence,
-                    needs_review=product_id is None,
-                )
-            )
-        job.raw_extracted_json = items_to_json(items)
-        job.status = JobStatus.needs_review.value
-        job.error_message = None
-        job.save(update_fields=["raw_extracted_json", "status", "error_message"])
-    except Exception as exc:  # worker must record failure, not lose the job
-        _save_failure(job, f"extraction failed: {type(exc).__name__}")
-    return job
+        )
+    return items
+
+
+def _finish_job(
+    job: Any,
+    *,
+    status: str,
+    raw_extracted_json: list[dict[str, Any]],
+    error_message: str | None,
+) -> bool:
+    """Write a terminal worker state and clear the transient staged input.
+
+    Guarded by the active statuses so a concurrent completion is never
+    overwritten; returns whether this call wrote the row.
+    """
+    from catalog.models import IngestionJob
+
+    active = [JobStatus.pending.value, JobStatus.processing.value]
+    updated = (
+        IngestionJob.objects.using("default")
+        .filter(pk=job.pk, status__in=active)
+        .update(
+            status=status,
+            raw_extracted_json=raw_extracted_json,
+            error_message=error_message,
+            pending_input_json=None,
+        )
+    )
+    return updated == 1
+
+
+def process_ingestion_job(job_id: str) -> dict[str, Any]:
+    """Worker step: validate/match staged candidates and persist the job result.
+
+    Idempotent: jobs already in a terminal state (``needs_review``,
+    ``completed``, ``failed``) are returned unchanged with no writes. A job left
+    in ``processing`` by a crashed worker is re-runnable (same deterministic
+    output), which is what acks-late redelivery and the stuck-job sweep rely on.
+    Invalid input becomes ``failed`` with an ``error_message``; unexpected
+    (e.g. database) exceptions propagate so the Celery task retries.
+    """
+    from catalog.models import IngestionJob
+
+    job = IngestionJob.objects.by_id(job_id).first()
+    if job is None:
+        logger.warning("ingestion.job.missing job_id=%s", job_id)
+        return {"job_id": str(job_id), "status": "missing", "processed": False}
+    active = [JobStatus.pending.value, JobStatus.processing.value]
+    if job.status not in active:
+        return {"job_id": str(job.id), "status": job.status, "processed": False}
+
+    IngestionJob.objects.using("default").filter(pk=job.pk, status__in=active).update(
+        status=JobStatus.processing.value, error_message=None
+    )
+
+    raw_items = job.pending_input_json
+    if not isinstance(raw_items, list) or not raw_items:
+        _finish_job(
+            job,
+            status=JobStatus.failed.value,
+            raw_extracted_json=[],
+            error_message="extraction produced no line items",
+        )
+        logger.info("ingestion.job.rejected job_id=%s error=no_line_items", job.id)
+        return {"job_id": str(job.id), "status": JobStatus.failed.value, "processed": True}
+
+    try:
+        items = _build_items(raw_items)
+    except ValueError as exc:
+        message = f"extraction failed: {type(exc).__name__}"
+        _finish_job(
+            job,
+            status=JobStatus.failed.value,
+            raw_extracted_json=[],
+            error_message=message,
+        )
+        logger.info(
+            "ingestion.job.rejected job_id=%s error=%s reason=%s",
+            job.id,
+            type(exc).__name__,
+            exc,
+        )
+        return {"job_id": str(job.id), "status": JobStatus.failed.value, "processed": True}
+
+    if not _finish_job(
+        job,
+        status=JobStatus.needs_review.value,
+        raw_extracted_json=items_to_json(items),
+        error_message=None,
+    ):
+        job.refresh_from_db()
+        return {"job_id": str(job.id), "status": job.status, "processed": False}
+    logger.info("ingestion.job.needs_review job_id=%s items=%s", job.id, len(items))
+    return {
+        "job_id": str(job.id),
+        "status": JobStatus.needs_review.value,
+        "processed": True,
+    }
+
+
+def fail_ingestion_job(job_id: str, message: str) -> dict[str, Any]:
+    """Terminal failure after worker retries are exhausted (or lost job)."""
+    from catalog.models import IngestionJob
+
+    job = IngestionJob.objects.by_id(job_id).first()
+    if job is None:
+        return {"job_id": str(job_id), "status": "missing", "processed": False}
+    active = [JobStatus.pending.value, JobStatus.processing.value]
+    if job.status not in active:
+        return {"job_id": str(job.id), "status": job.status, "processed": False}
+    processed = _finish_job(
+        job,
+        status=JobStatus.failed.value,
+        raw_extracted_json=[],
+        error_message=message,
+    )
+    if not processed:
+        job.refresh_from_db()
+        return {"job_id": str(job.id), "status": job.status, "processed": False}
+    logger.error("ingestion.job.failed job_id=%s error=%s", job.id, message)
+    return {"job_id": str(job.id), "status": JobStatus.failed.value, "processed": True}
 
 
 def _lock_job_for_confirm(write_db: str, job_uuid: uuid.UUID) -> Any:
@@ -338,7 +487,9 @@ def confirm_job(
                 "shop_id": effective_shop_id,
                 "product_id": str(item.suggested_product_id),
                 "price_npr": item.price_npr,
-                "source_type": _SOURCE_BY_INPUT.get(job.input_type, "crowd_manual"),
+                "source_type": _SOURCE_BY_INPUT.get(
+                    job.input_type, SourceType.CROWD_MANUAL
+                ).value,
                 "submitted_by": submitted_by,
                 "confidence_score": item.confidence,
             }
@@ -378,8 +529,3 @@ def confirm_job(
         return loser_job
     job.refresh_from_db(using=write_db)
     return job
-
-
-def run_now(job_id: str, payload: bytes) -> Any:
-    """Same-path inline execution used by the API."""
-    return process_job(job_id, payload)

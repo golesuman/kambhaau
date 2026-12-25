@@ -1,20 +1,18 @@
 """Database-backed ingestion job store over the ``IngestionJob`` model.
 
-Jobs live in the database so every Gunicorn worker can read and confirm the same
-job. Extracted items (already redacted) are persisted as JSON dicts in
-``IngestionJob.raw_extracted_json``; raw upload bytes are never stored in the
-database or written to disk.
+Jobs live in the database so Gunicorn workers, the outbox relay and Celery
+workers share them. The request process stages redacted candidate dicts in
+``pending_input_json``; the worker writes final redacted items to
+``raw_extracted_json``. Raw upload bytes are never stored or written to disk.
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from enum import Enum
-from typing import Any, Literal
+from enum import StrEnum
+from typing import Any
 
 from catalog.models import IngestionJob, User
-
-InputType = Literal["voice", "receipt_photo", "shelf_photo", "shopping_list_photo"]
 
 # Internal submitter used until real phone/OTP auth exists. Jobs need a NOT NULL
 # user_id FK; real submissions by this user are stored as submitted_by=NULL.
@@ -22,7 +20,14 @@ DEMO_USER_PHONE = "0000000000"
 DEMO_USER_NAME = "Demo submitter"
 
 
-class JobStatus(str, Enum):
+class InputType(StrEnum):
+    VOICE = "voice"
+    RECEIPT_PHOTO = "receipt_photo"
+    SHELF_PHOTO = "shelf_photo"
+    SHOPPING_LIST_PHOTO = "shopping_list_photo"
+
+
+class JobStatus(StrEnum):
     pending = "pending"
     processing = "processing"
     needs_review = "needs_review"
@@ -31,6 +36,14 @@ class JobStatus(str, Enum):
 
     def __str__(self) -> str:
         return self.value
+
+
+class SourceType(StrEnum):
+    MERCHANT_MANUAL = "merchant_manual"
+    MERCHANT_VOICE = "merchant_voice"
+    MERCHANT_OCR = "merchant_ocr"
+    CROWD_RECEIPT = "crowd_receipt"
+    CROWD_MANUAL = "crowd_manual"
 
 
 @dataclass
@@ -60,13 +73,24 @@ def get_demo_user() -> User:
     return user
 
 
-def create_job(*, input_type: InputType, shop_id: str | None = None) -> IngestionJob:
-    """Persist a new pending job (multi-worker safe; no in-memory state)."""
-    return IngestionJob.objects.using("default").create(
+def create_job(
+    *,
+    input_type: InputType | str,
+    shop_id: str | None = None,
+    pending_input: list[dict[str, Any]] | None = None,
+    using: str = "default",
+) -> IngestionJob:
+    """Persist a new pending job (multi-worker safe; no in-memory state).
+
+    ``pending_input`` is the redacted candidate list staged for the background
+    worker (see ``services.ingest.stage_candidates``); raw bytes never reach here.
+    """
+    return IngestionJob.objects.using(using).create(
         user=get_demo_user(),
         shop_id=shop_id,
-        input_type=input_type,
+        input_type=str(input_type),
         status=JobStatus.pending.value,
+        pending_input_json=pending_input,
     )
 
 

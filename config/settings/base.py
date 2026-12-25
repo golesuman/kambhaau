@@ -13,6 +13,7 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 
+from celery.schedules import crontab
 from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -50,6 +51,8 @@ INSTALLED_APPS = [
     "corsheaders",
     "rest_framework",
     "catalog",
+    "outbox",
+    "idempotency",
     "api",
 ]
 
@@ -180,7 +183,7 @@ CORS_ALLOWED_ORIGINS = list(
     env_csv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
 )
 CORS_ALLOW_METHODS = ["GET", "POST", "OPTIONS"]
-CORS_ALLOW_HEADERS = ["content-type", "x-admin-token"]
+CORS_ALLOW_HEADERS = ["content-type", "x-admin-token", "idempotency-key"]
 CORS_ALLOW_CREDENTIALS = False
 
 # --- KamBhaau runtime configuration -----------------------------------------
@@ -229,6 +232,92 @@ if ROUTING_PROVIDER not in {"haversine", "osrm"}:
 MAX_REQUEST_BODY_BYTES = MAX_UPLOAD_BYTES + 65_536
 DATA_UPLOAD_MAX_MEMORY_SIZE = MAX_REQUEST_BODY_BYTES + 1_000_000
 FILE_UPLOAD_MAX_MEMORY_SIZE = MAX_REQUEST_BODY_BYTES
+
+# --- Background processing: transactional outbox + Celery -------------------
+# Redis is the default broker (DB 1; REDIS_URL/db 0 is the optional GEO index).
+# The broker URL is env-swappable: RabbitMQ works by setting, for example,
+#   CELERY_BROKER_URL=amqp://kambhaau:<password>@rabbitmq:5672//
+# No code changes are needed; routing uses Celery queues only.
+CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", "redis://localhost:6379/1")
+# Results are not consumed anywhere; keep the backend off unless explicitly set.
+CELERY_RESULT_BACKEND = os.getenv("CELERY_RESULT_BACKEND", "").strip() or None
+CELERY_TASK_IGNORE_RESULT = CELERY_RESULT_BACKEND is None
+# local.py defaults eager to true (no Redis/worker needed); test.py forces it.
+CELERY_TASK_ALWAYS_EAGER = env_bool("CELERY_TASK_ALWAYS_EAGER", False)
+CELERY_TASK_EAGER_PROPAGATES = env_bool("CELERY_TASK_EAGER_PROPAGATES", False)
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
+CELERY_TASK_TRACK_STARTED = True
+CELERY_TIMEZONE = "UTC"
+CELERY_ENABLE_UTC = True
+# Redis reserves unacked (acks-late) messages for visibility_timeout seconds;
+# 3600 s keeps long maintenance/ingestion tasks from being redelivered while
+# running. Ignored by non-Redis brokers (RabbitMQ has native redelivery).
+CELERY_BROKER_TRANSPORT_OPTIONS = (
+    {"visibility_timeout": 3600}
+    if CELERY_BROKER_URL.startswith(("redis://", "rediss://", "sentinel://"))
+    else {}
+)
+CELERY_IMPORTS = ("services.tasks",)
+CELERY_TASK_ROUTES = {
+    "services.tasks.process_ingestion": {"queue": "ingest"},
+    "services.tasks.sync_shop_geo": {"queue": "indexing"},
+    "services.tasks.purge_ingest_jobs_task": {"queue": "maintenance"},
+    "services.tasks.purge_outbox_task": {"queue": "maintenance"},
+    "services.tasks.purge_idempotency_task": {"queue": "maintenance"},
+}
+CELERY_BEAT_SCHEDULE = {
+    "purge-ingest-jobs-daily": {
+        "task": "services.tasks.purge_ingest_jobs_task",
+        "schedule": crontab(hour=3, minute=0),
+        "options": {"queue": "maintenance"},
+    },
+    "purge-outbox-daily": {
+        "task": "services.tasks.purge_outbox_task",
+        "schedule": crontab(hour=3, minute=15),
+        "options": {"queue": "maintenance"},
+    },
+    "purge-idempotency-hourly": {
+        "task": "services.tasks.purge_idempotency_task",
+        "schedule": crontab(minute=30),
+        "options": {"queue": "maintenance"},
+    },
+}
+
+# Outbox relay retry/claim/retention knobs and stuck-ingestion threshold.
+OUTBOX_MAX_ATTEMPTS = env_int("OUTBOX_MAX_ATTEMPTS", 5)
+OUTBOX_CLAIM_TIMEOUT_SECONDS = env_int("OUTBOX_CLAIM_TIMEOUT_SECONDS", 60)
+OUTBOX_POLL_INTERVAL_SECONDS = env_float("OUTBOX_POLL_INTERVAL_SECONDS", 1.0)
+OUTBOX_BATCH_SIZE = env_int("OUTBOX_BATCH_SIZE", 100)
+OUTBOX_MAX_BACKOFF_SECONDS = env_int("OUTBOX_MAX_BACKOFF_SECONDS", 3600)
+OUTBOX_RETENTION_DAYS = env_int("OUTBOX_RETENTION_DAYS", 7)
+OUTBOX_FAILED_RETENTION_DAYS = env_int("OUTBOX_FAILED_RETENTION_DAYS", 30)
+INGEST_STUCK_MINUTES = env_int("INGEST_STUCK_MINUTES", 15)
+
+# Idempotency-Key replay layer for important write endpoints.
+IDEMPOTENCY_TTL_HOURS = env_int("IDEMPOTENCY_TTL_HOURS", 24)
+IDEMPOTENCY_LOCK_TIMEOUT_SECONDS = env_int("IDEMPOTENCY_LOCK_TIMEOUT_SECONDS", 60)
+
+if OUTBOX_MAX_ATTEMPTS < 1:
+    raise ImproperlyConfigured("OUTBOX_MAX_ATTEMPTS must be >= 1")
+if OUTBOX_CLAIM_TIMEOUT_SECONDS < 1:
+    raise ImproperlyConfigured("OUTBOX_CLAIM_TIMEOUT_SECONDS must be >= 1")
+if OUTBOX_POLL_INTERVAL_SECONDS <= 0:
+    raise ImproperlyConfigured("OUTBOX_POLL_INTERVAL_SECONDS must be > 0")
+if OUTBOX_BATCH_SIZE < 1:
+    raise ImproperlyConfigured("OUTBOX_BATCH_SIZE must be >= 1")
+if OUTBOX_MAX_BACKOFF_SECONDS < 1:
+    raise ImproperlyConfigured("OUTBOX_MAX_BACKOFF_SECONDS must be >= 1")
+if OUTBOX_RETENTION_DAYS < 1 or OUTBOX_FAILED_RETENTION_DAYS < 1:
+    raise ImproperlyConfigured("OUTBOX retention days must be >= 1")
+if INGEST_STUCK_MINUTES < 1:
+    raise ImproperlyConfigured("INGEST_STUCK_MINUTES must be >= 1")
+if IDEMPOTENCY_TTL_HOURS < 1:
+    raise ImproperlyConfigured("IDEMPOTENCY_TTL_HOURS must be >= 1")
+if IDEMPOTENCY_LOCK_TIMEOUT_SECONDS < 1:
+    raise ImproperlyConfigured("IDEMPOTENCY_LOCK_TIMEOUT_SECONDS must be >= 1")
 
 # --- Logging ----------------------------------------------------------------
 LOGGING = {

@@ -131,8 +131,41 @@ def test_purge_needs_review_uses_its_own_older_window() -> None:
     assert IngestionJob.objects.count() == 0
 
 
+def test_purge_marks_processing_jobs_stuck_once_past_stuck_window() -> None:
+    user = make_user("9800000203")
+    stuck = _job(user, status="processing", age_days=0)
+    IngestionJob.objects.filter(pk=stuck.pk).update(
+        created_at=timezone.now() - timedelta(minutes=16)
+    )
+    fresh = _job(user, status="processing", age_days=0)
+    IngestionJob.objects.filter(pk=fresh.pk).update(
+        created_at=timezone.now() - timedelta(minutes=2)
+    )
+
+    out = io.StringIO()
+    call_command("purge_ingest_jobs", stdout=out)
+
+    # Stuck processing job is failed after INGEST_STUCK_MINUTES (default 15),
+    # but is younger than the 14-day failed retention so the row stays visible.
+    assert "marked_failed=1 deleted_failed=0" in out.getvalue()
+    stuck.refresh_from_db()
+    fresh.refresh_from_db()
+    assert stuck.status == "failed"
+    assert "stuck-job window" in stuck.error_message
+    assert fresh.status == "processing"
+
+    # --stuck-minutes overrides the threshold (fresh job is 2 minutes old).
+    custom = io.StringIO()
+    call_command("purge_ingest_jobs", "--stuck-minutes", "1", stdout=custom)
+    assert "marked_failed=1" in custom.getvalue()
+    fresh.refresh_from_db()
+    assert fresh.status == "failed"
+
+
 def test_purge_rejects_non_positive_days() -> None:
     with pytest.raises(CommandError):
         call_command("purge_ingest_jobs", "--older-than-days", "0")
     with pytest.raises(CommandError):
         call_command("purge_ingest_jobs", "--needs-review-days", "0")
+    with pytest.raises(CommandError):
+        call_command("purge_ingest_jobs", "--stuck-minutes", "0")

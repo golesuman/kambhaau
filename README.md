@@ -3,7 +3,7 @@
 > **सस्तो सामान, छोटो बाटो — सबैभन्दा कम कुल खर्च।**
 > _Find the lowest total grocery cost near you — item prices + travel factored in._
 
-KamBhaau is a backend-only, portfolio-grade Django 5.2 + Django REST Framework service for hyper-local grocery price discovery in Nepal. A shopper builds a bilingual (Nepali/English) basket and the API ranks nearby shops by **total landed cost** — item prices plus round-trip travel — and can find a cheaper two-stop split. It ships with deterministic ingestion, an optional async read replica, real database constraints, a measured benchmark documented in [`docs/performance.md`](docs/performance.md), and a deterministic test suite that needs no external services.
+KamBhaau is a backend-only, portfolio-grade Django 5.2 + Django REST Framework service for hyper-local grocery price discovery in Nepal. A shopper builds a bilingual (Nepali/English) basket and the API ranks nearby shops by **total landed cost** — item prices plus round-trip travel — and can find a cheaper two-stop split. It ships with deterministic ingestion, transactional-outbox-backed Celery background workers, an optional async read replica, idempotency keys for important writes, real database constraints, a measured benchmark documented in [`docs/performance.md`](docs/performance.md), and a deterministic test suite that needs no external services.
 
 ```
 total_landed_cost_npr = round(item_subtotal + travel_cost, 2)
@@ -18,18 +18,22 @@ travel_cost           = round(round_trip_km × rate_per_km, 2)   # public transp
 - **PostgreSQL 16 + PostGIS + pg_trgm + pgvector + pg_uuidv7**: real spatial queries, generated full-text search, trigram fallback, UUIDv7 primary keys.
 - **Optimized bilingual autocomplete**: prefix-first FTS, overfetch ×3 + Python rescoring, 15 s bounded per-worker cache, deferred nearby-price lookup.
 - **Landed-cost optimizer**: complete single-shop ranking, top-5 partial options, best two-stop split with savings math; Haversine default, optional OSRM.
-- **Privacy-first ingestion**: deterministic extractor, PII redaction, raw upload bytes never persisted, request body cap rejected before parsing, once-only transactional confirm with idempotent replay.
+- **Privacy-first ingestion**: deterministic extractor, PII redaction, raw upload bytes never persisted, pre-parse request body cap, async worker pipeline; once-only transactional confirm.
+- **Transactional outbox + Celery workers**: uploads/registrations write a domain change and outbox event in one transaction; a relay publishes to Redis-backed Celery queues (RabbitMQ swappable via `CELERY_BROKER_URL`), workers process ingestion and optional Redis GEO sync, beat runs daily purges; retries with exponential backoff and a dead-letter state. Local/test default to eager inline delivery with no Redis or worker.
+- **`Idempotency-Key` replay layer**: Stripe-style optional header on `POST /prices/manual`, `POST /shops` and `POST /ingest/jobs/{id}/confirm`; same key + same body replays the stored 2xx response with `Idempotency-Replayed: true` and no duplicate side effects; same key + different body or a fresh in-progress lease returns 409.
+- **Uniform API envelope**: every `/api/v1/*` response (success and every error family) is `{"success": bool, "data": ..., "error": ...|null, "meta": {}}`; `/health` stays plain `{"status": "ok"}`. A small `api/responses.py` helper wraps success payloads, and the exception/middleware/handler paths emit the same shape.
 - **Optional streaming read replica** with production-only router and automatic primary fallback for connection errors.
-- **Measured performance** (4 web containers + replica, k6): **496.1 req/s** max sustainable step, **p95 211.3 ms / p99 312.9 ms**, **0 errors**; CPU-bound with `postgres-replica` the hottest container.
-- **174 passing tests** (7 opt-in PostgreSQL integration tests skipped by default), CI/deploy/release workflows included and locally validated.
+- **Measured performance** (4 web containers + replica, k6): **496.1 req/s** max sustainable step, **p95 211.3 ms / p99 312.9 ms**, **0 errors**; CPU-bound with `postgres-replica` the hottest container. (Measured before worker/beat/relay were added to Compose; indicative only.)
+- **241 passing tests** (7 opt-in PostgreSQL integration tests skipped by default; 248 collected), CI/deploy/release workflows included and locally validated.
 
 **Tech stack**
 
 | Layer | Tools |
 | --- | --- |
-| Runtime | Python 3.12, Django 5.2, Django REST Framework, Gunicorn 23 (sync workers) |
+| Runtime | Python 3.12, Django 5.2, Django REST Framework, Gunicorn 23 (sync workers), Celery 5 (workers/beat), Redis broker by default (RabbitMQ URL swappable) |
 | Data | PostgreSQL 16, PostGIS, pg_trgm, pgvector, pg_uuidv7, psycopg 3 (`[binary,pool]`) |
-| Optional services | Redis 7 (GEO read index), Meilisearch (search index), OSRM (routing) |
+| Background | `outbox` + `idempotency` apps, `services/tasks.py`, Celery worker queues `ingest` / `indexing` / `maintenance`, relay command, beat scheduler |
+| Optional services | Redis 7 (Celery broker DB 1; optional GEO read index on DB 0), Meilisearch (search index), OSRM (routing) |
 | Ops / CI | Docker, Docker Compose, Caddy 2 (optional TLS), GitHub Actions, python-semantic-release |
 | Tests / perf | pytest, pytest-django, uv; k6 used for the benchmark |
 
@@ -39,19 +43,27 @@ travel_cost           = round(round_trip_km × rate_per_km, 2)   # public transp
 flowchart LR
     Client["REST client / curl"] --> Caddy["Caddy 2 (optional profile)<br/>HTTPS + reverse proxy"]
     Client -.->|direct :8000 in Compose demo| Web
-    Caddy --> Web["Django + DRF on Gunicorn :8000<br/>api · services · catalog · config"]
-    Web --> PG[("PostgreSQL 16 primary<br/>PostGIS · pg_trgm · pgvector · pg_uuidv7")]
+    Caddy --> Web["Django + DRF on Gunicorn :8000<br/>api · services · catalog · outbox · idempotency · config"]
+    Web -->|"domain write + outbox row (one txn)"| PG[("PostgreSQL 16 primary<br/>PostGIS · pg_trgm · pgvector · pg_uuidv7")]
     PG -.->|async WAL streaming| Rep[("PostgreSQL streaming replica<br/>optional profile: replica")]
     Web -.->|discovery reads via router| Rep
-    Web -.->|GEO_BACKEND=redis| Redis[("Redis 7<br/>optional GEO index")]
+    Relay["relay: publish_outbox --loop"] -->|claim due rows| PG
+    Relay -->|"dispatch (outside txn)"| Broker[("Redis 7 DB 1<br/>Celery broker (default)")]
+    Broker --> Worker["Celery worker<br/>ingest · indexing · maintenance"]
+    Worker -->|"job status/items, optional GEO sync"| PG
+    Beat["Celery beat<br/>daily/hourly maintenance"] --> Broker
+    Worker -.->|GEO_BACKEND=redis, DB 0| Redis[("Redis 7<br/>optional GEO read index")]
+    Web -.->|GEO_BACKEND=redis| Redis
     Web -.->|SEARCH_BACKEND=meilisearch| Meili[("Meilisearch<br/>optional search")]
     Web -.->|ROUTING_PROVIDER=osrm| OSRM[("OSRM<br/>optional routing")]
 ```
 
-- **`api/`** — thin DRF views, serializers, admin permission, body-cap middleware, error envelope.
-- **`services/`** — pure optimizer/search scoring/matcher/privacy/cache plus timeout/fallback clients and ingestion orchestration.
-- **`catalog/`** — six models, custom QuerySets/Managers (all data access), migrations, seed data, management commands.
-- **`config/`** — settings package (`base/local/test/production/integration`), primary/replica router, URLs, WSGI/ASGI.
+- **`api/`** — thin DRF views, serializers, admin permission, body-cap middleware, error envelope; protected writes use the `Idempotency-Key` mixin.
+- **`services/`** — pure optimizer/search scoring/matcher/privacy/cache plus timeout/fallback clients, ingestion orchestration, maintenance use cases and Celery tasks (`services/tasks.py`).
+- **`catalog/`** — seven models (the six domain tables + `ingestion_jobs`), custom QuerySets/Managers (all data access), migrations, seed data, management commands.
+- **`outbox/`** — transactional outbox model/manager, relay, `publish_outbox` management command (compose `relay` service).
+- **`idempotency/`** — `IdempotencyRecord` model/manager, DRF `IdempotentWriteMixin` (header validation, fingerprint, claim/complete/replay).
+- **`config/`** — settings package (`base/local/test/production/integration`), Celery app (`config/celery.py`), primary/replica router, URLs, WSGI/ASGI.
 
 Full diagrams, data model, request flows, replica semantics and design trade-offs: [`docs/architecture.md`](docs/architecture.md).
 
@@ -79,9 +91,29 @@ Full diagrams, data model, request flows, replica semantics and design trade-off
 
 **Privacy-first ingestion (`POST /api/v1/ingest/voice|image`, `GET .../jobs/{id}`, `POST .../confirm`)**
 
-- Multipart upload checks: body cap from `Content-Length` rejected **before** parsing by middleware (413), then form/shop checks (422), file presence (422), MIME allowlist (415), per-file `MAX_UPLOAD_BYTES` (413). Accepted bodies stay in memory; raw bytes are never persisted or written to disk by the app.
-- Deterministic extractor accepts JSON/transcript items; redacts phone, PAN, card-like and email tokens; matches against up to 500 products via SHA-256 hashed 768-dim embeddings with cosine ≥ 0.88. Every success ends in `needs_review`; jobs are rows in `ingestion_jobs` so any worker can read or confirm them. No background queue yet.
-- Confirm is admin-gated and transactional: row lock + `committed_at` replay check + pre-write validation (`canonical_product_id`, shop rules) + atomic price upsert/history/trust bump + guarded update; concurrent confirms cannot double-commit. Write endpoints use fail-closed `X-Admin-Token` (503 when unset outside explicit dev opt-in, 403 on mismatch).
+- Multipart upload checks: body cap from `Content-Length` rejected **before** parsing by middleware (413), then form/shop checks (422), file presence (422), MIME allowlist (415), per-file `MAX_UPLOAD_BYTES` (413). Accepted bodies stay in memory; raw bytes are never persisted or written to disk by the app. The request decodes the deterministic JSON/transcript extractor and pre-redacts candidate strings, stages them on the pending job (`pending_input_json`, never exposed by the API), creates `ingestion.requested` in `outbox_events`, commits, and returns `202` with envelope data `{"job_id", "status": "pending"}`. There is no inline matching in the request.
+- A relay claims committed outbox rows and dispatches `services.tasks.process_ingestion` to the `ingest` queue. The worker validates the staged candidates, redacts again, matches up to 500 products via SHA-256 hashed 768-dim embeddings with cosine ≥ 0.88, and writes `needs_review` (or `failed` + `error_message`) plus redacted `raw_extracted_json`; staged input is cleared. Invalid input fails immediately; transient exceptions retry up to 3 times with backoff, then mark the job failed. Duplicate/terminal deliveries are no-ops. Local/test defaults (`CELERY_TASK_ALWAYS_EAGER=true`) run the relay inline right after the transaction, so no Redis or worker is needed.
+- GET returns `status: "pending"` with `items: []` until the worker finishes; polling then reaches `needs_review` or `failed`. Outbox events are internal (not part of the public API).
+- Confirm is admin-gated and transactional: row lock + `committed_at` replay check + pre-write validation (`canonical_product_id`, shop rules) + atomic price upsert/history/trust bump + guarded update; concurrent confirms cannot double-commit. The same endpoint also accepts an optional `Idempotency-Key` header for response replay (see below). Write endpoints use fail-closed `X-Admin-Token` (503 when unset outside explicit dev opt-in, 403 on mismatch).
+
+**Idempotency-Key for important writes**
+
+- Optional `Idempotency-Key` header (1–255 chars, `[A-Za-z0-9._:-]`) on `POST /api/v1/prices/manual`, `POST /api/v1/shops` and `POST /api/v1/ingest/jobs/{job_id}/confirm`. Without the header, behaviour is unchanged.
+- Scopes (`prices.manual`, `shops.create`, `ingest.confirm`) are operation names, so the same key can be reused independently on different operations. The request fingerprint is SHA-256 over method, scope, path and canonical validated body; same key + different fingerprint → `409 idempotency_conflict` with no writes.
+- The idempotency row, business writes and stored 2xx response commit in one transaction. Replaying the same key + body returns the stored status/body with `Idempotency-Replayed: true` and executes nothing again (no extra price history, trust bump or shop/outbox event). A fresh `in_progress` lease for the same key → `409 idempotency_in_progress`; after `IDEMPOTENCY_LOCK_TIMEOUT_SECONDS` (60) the same request may take over the stale lease. Invalid keys → `422 validation_failed` with field `Idempotency-Key`; admin gate (403/503) and validation errors never create rows.
+- Records carry `expires_at` (`IDEMPOTENCY_TTL_HOURS`, 24); expired rows are treated as absent on claim and removed by the hourly `purge_idempotency_task` beat task.
+- Example:
+
+```sh
+curl -X POST http://127.0.0.1:8000/api/v1/prices/manual \
+  -H 'Content-Type: application/json' -H 'X-Admin-Token: <token>' \
+  -H 'Idempotency-Key: price-batch-2026-12-25-a' \
+  -d '[{"shop_id":"<uuid>","product_id":"<uuid>","price_npr":125.5,"source_type":"merchant_manual"}]'
+# retry the exact same request (e.g. after a timeout): same JSON + header → stored response,
+# header Idempotency-Replayed: true; changing the body with the same key → 409 idempotency_conflict
+```
+
+The mechanism is generic (operation scope + fingerprint + stored response) and is the same primitive a future order/stock/payment-gateway endpoint would use; KamBhaau has no payments, orders or stock models today.
 
 **Scope guardrail:** price discovery only — no checkout, payments, POS, tax invoices, IRD/CBMS e-billing, fiscal numbering, delivery, or frontend/PWA.
 
@@ -121,7 +153,7 @@ curl http://127.0.0.1:8000/health
 curl 'http://127.0.0.1:8000/api/v1/search?q=chaamal&limit=5'
 ```
 
-Local settings default to `DEBUG=True` but not to insecure mode: without `DJANGO_SECRET_KEY` or an explicit `ALLOW_INSECURE_DEV=true`, `manage.py` exits with an instructive `RuntimeError`. `ALLOW_INSECURE_DEV=true` enables the dev `SECRET_KEY` fallback, JSON fake uploads, and tokenless admin writes when `ADMIN_TOKEN` is unset; `local.py` is never used by WSGI/ASGI or the container. Against a local PostgreSQL with the ops image/extensions, omit `DJANGO_DB_ENGINE` (defaults: `POSTGRES_HOST=localhost`, user/db/password `kambhaau`, port 5432).
+Local settings default to `DEBUG=True` but not to insecure mode: without `DJANGO_SECRET_KEY` or an explicit `ALLOW_INSECURE_DEV=true`, `manage.py` exits with an instructive `RuntimeError`. `ALLOW_INSECURE_DEV=true` enables the dev `SECRET_KEY` fallback, JSON fake uploads, and tokenless admin writes when `ADMIN_TOKEN` is unset; `local.py` is never used by WSGI/ASGI or the container. `local.py` also defaults `CELERY_TASK_ALWAYS_EAGER=true`: the post-transaction eager relay dispatches tasks inline, so runserver needs no Redis broker or worker (export `CELERY_TASK_ALWAYS_EAGER=false` to enqueue to a broker instead). Against a local PostgreSQL with the ops image/extensions, omit `DJANGO_DB_ENGINE` (defaults: `POSTGRES_HOST=localhost`, user/db/password `kambhaau`, port 5432).
 
 ## Quickstart (Docker Compose, local demo)
 
@@ -144,7 +176,7 @@ docker compose --env-file .env.example --profile replica config --quiet
 docker compose --env-file .env.example --profile caddy config --quiet
 ```
 
-Services: `postgres-primary` (PostgreSQL 16 + PostGIS + pg_trgm + pgvector + pg_uuidv7), `redis`, `web` (Gunicorn, non-root, production settings). Optional profiles: `--profile replica` adds a streaming standby; `--profile caddy` adds the HTTPS reverse proxy. The `web` entrypoint runs migrations and warms optional derived read indexes once before Gunicorn starts.
+Services: `postgres-primary` (PostgreSQL 16 + PostGIS + pg_trgm + pgvector + pg_uuidv7), `redis` (Celery broker DB 1; optional GEO index DB 0), `web` (Gunicorn, non-root, production settings), `worker` (Celery worker on queues `ingest,indexing,maintenance`), `beat` (Celery beat scheduler) and `relay` (`manage.py publish_outbox --loop`). The last three reuse the `web` image but override the entrypoint so they never migrate or rebuild indexes; they wait for `web` to be healthy (migrations applied) and Redis to be healthy. Optional profiles: `--profile replica` adds a streaming standby; `--profile caddy` adds the HTTPS reverse proxy. The `web` entrypoint runs migrations and warms optional derived read indexes once before Gunicorn starts.
 
 ## Settings split
 
@@ -153,10 +185,10 @@ Pick a settings module with `DJANGO_SETTINGS_MODULE` (`manage.py` defaults to `l
 | Module | Used by | Behaviour |
 | --- | --- | --- |
 | `base.py` | imported by all | Apps, middleware, `build_databases()`, DRF JSON-only + error handler, CORS, runtime knobs, logging, body/memory caps. Never sets a usable `SECRET_KEY`; locked domain constants live in `services/optimizer.py` / `services/matcher.py`. |
-| `local.py` | `manage.py` default | `DEBUG=True` by default; localhost hosts; console logging; `ALLOW_INSECURE_DEV=False` by default (fail closed); strips any replica alias and never installs the router. |
-| `test.py` | pytest | `DEBUG=False`, fixed test key, SQLite `:memory:`, `ALLOW_INSECURE_DEV=True`, pinned knobs, search cache TTL `0` (tests enable it explicitly), single database. |
-| `integration.py` | Opt-in PostgreSQL tests | Real PostgreSQL primary from `POSTGRES_*`; same replica/router wiring as production when `POSTGRES_REPLICA_HOST` is set; psycopg pool disabled for pytest-django. |
-| `production.py` | WSGI/ASGI, container | `DEBUG=False`, `ALLOW_INSECURE_DEV=False` forced; requires `DJANGO_SECRET_KEY` (≥32 chars) and `ADMIN_TOKEN` (≥16 chars) rejecting placeholder markers; requires non-empty `DJANGO_ALLOWED_HOSTS` without `*`; secure TLS/HSTS/cookie defaults from env; installs `PrimaryReplicaRouter` only when a replica alias exists. |
+| `local.py` | `manage.py` default | `DEBUG=True` by default; localhost hosts; console logging; `ALLOW_INSECURE_DEV=False` by default (fail closed); `CELERY_TASK_ALWAYS_EAGER=True` by default (no broker/worker needed); strips any replica alias and never installs the router. |
+| `test.py` | pytest | `DEBUG=False`, fixed test key, SQLite `:memory:`, `ALLOW_INSECURE_DEV=True`, pinned knobs, search cache TTL `0`, Celery eager + propagate `True` with `memory://` broker (no Redis/worker), single database. |
+| `integration.py` | Opt-in PostgreSQL tests | Real PostgreSQL primary from `POSTGRES_*`; same replica/router wiring as production when `POSTGRES_REPLICA_HOST` is set; psycopg pool disabled for pytest-django; Celery eager with `memory://` broker (no worker needed). |
+| `production.py` | WSGI/ASGI, container | `DEBUG=False`, `ALLOW_INSECURE_DEV=False` forced; requires `DJANGO_SECRET_KEY` (≥32 chars) and `ADMIN_TOKEN` (≥16 chars) rejecting placeholder markers; requires non-empty `DJANGO_ALLOWED_HOSTS` without `*`; secure TLS/HSTS/cookie defaults from env; installs `PrimaryReplicaRouter` only when a replica alias exists; real Celery worker/beat/relay via compose. |
 
 ## API endpoints
 
@@ -165,15 +197,28 @@ Pick a settings module with `DJANGO_SETTINGS_MODULE` (`manage.py` defaults to `l
 | `GET` | `/health`, `/api/v1/health` | Liveness: `{"status":"ok"}` |
 | `GET` | `/api/v1/search` | Bilingual search (`q` 1–120, optional `lat`+`lng` together, `radius_km`, `limit` 1–20) |
 | `GET` | `/api/v1/shops/nearby` | Active shops within radius, nearest first (`lat`, `lng`, `radius_km` ≤ 10) |
-| `POST` | `/api/v1/shops` | Register a shop (admin gate); `201` |
+| `POST` | `/api/v1/shops` | Register a shop (admin gate); `201`; optional `Idempotency-Key` (`shops.create`) |
 | `POST` | `/api/v1/basket/optimize` | Complete ranking, partial options, best two-stop split |
-| `POST` | `/api/v1/prices/manual` | Upsert prices + append history (admin gate) |
-| `POST` | `/api/v1/ingest/voice` | Multipart voice note → inline job (`202`) |
-| `POST` | `/api/v1/ingest/image` | Multipart receipt/shelf/list photo + `input_type` → inline job (`202`) |
-| `GET` | `/api/v1/ingest/jobs/{job_id}` | Job status and items (`404` unknown/malformed) |
-| `POST` | `/api/v1/ingest/jobs/{job_id}/confirm` | One-tap confirm (admin gate), idempotent replay, optional `shop_id` when job has none |
+| `POST` | `/api/v1/prices/manual` | Upsert prices + append history (admin gate); optional `Idempotency-Key` (`prices.manual`) |
+| `POST` | `/api/v1/ingest/voice` | Multipart voice note → pending job + outbox event (`202`); worker completes |
+| `POST` | `/api/v1/ingest/image` | Multipart receipt/shelf/list photo + `input_type` → pending job + outbox event (`202`); worker completes |
+| `GET` | `/api/v1/ingest/jobs/{job_id}` | Job status and items (`404` unknown/malformed); `pending` has `items: []` |
+| `POST` | `/api/v1/ingest/jobs/{job_id}/confirm` | One-tap confirm (admin gate), internal `committed_at` replay, optional `shop_id` when job has none; optional `Idempotency-Key` (`ingest.confirm`) |
 
-Errors always use the envelope `{"error": {"code", "message", "details"}}`. Codes: `unauthorized` 401, `forbidden` 403, `not_found` 404, `method_not_allowed` 405, `conflict` 409, `payload_too_large` 413, `unsupported_media_type` 415, `validation_failed` 422 (DRF validation/parse errors are mapped from 400 to 422), `service_unavailable` 503 (other statuses → `http_error`). Full shapes and rules: [`docs/api-contract.md`](docs/api-contract.md).
+**Response envelope (all `/api/v1/*` responses).** Success bodies are
+`{"success": true, "data": <endpoint payload>, "error": null, "meta": {}}`; errors are
+`{"success": false, "data": null, "error": {"code", "message", "details"}, "meta": {}}`.
+Endpoint payloads (search `{query, results}`, nearby `{shops}`, shop object, prices
+`{updated, price_ids}`, basket `{results, partial_options, best_split, routing, count}`,
+ingest `{job_id, status}`, job `{job_id, status, input_type, items, error_message}`)
+are unchanged inside `data`. HTTP status codes are unchanged; `meta` is always `{}`
+today. This is a breaking shape change from the earlier flat bodies (0.x).
+`GET /health` and `/api/v1/health` are the explicit exception and stay plain
+`{"status": "ok"}` for probes.
+
+Error codes: `unauthorized` 401, `forbidden` 403, `not_found` 404, `method_not_allowed` 405, `conflict` 409 (generic), `idempotency_conflict` / `idempotency_in_progress` 409 (Idempotency-Key), `payload_too_large` 413, `unsupported_media_type` 415, `validation_failed` 422 (DRF validation/parse errors are mapped from 400 to 422), `service_unavailable` 503 (other statuses → `http_error`). CORS allows `Content-Type`, `X-Admin-Token` and `Idempotency-Key`. Full shapes and rules: [`docs/api-contract.md`](docs/api-contract.md).
+
+**Background knobs** (see `.env.example`): `CELERY_BROKER_URL` (default `redis://localhost:6379/1`; compose `redis://redis:6379/1`; RabbitMQ e.g. `amqp://user:pass@rabbitmq:5672//` works unchanged), `CELERY_RESULT_BACKEND` (empty = ignored results), `CELERY_TASK_ALWAYS_EAGER` (false in Compose/production; true by default in local/test), `CELERY_WORKER_CONCURRENCY` (2), `OUTBOX_MAX_ATTEMPTS` (5), `OUTBOX_CLAIM_TIMEOUT_SECONDS` (60), `OUTBOX_POLL_INTERVAL_SECONDS` (1), `OUTBOX_BATCH_SIZE` (100), `OUTBOX_MAX_BACKOFF_SECONDS` (3600), `OUTBOX_RETENTION_DAYS` (7), `OUTBOX_FAILED_RETENTION_DAYS` (30), `INGEST_STUCK_MINUTES` (15), `IDEMPOTENCY_TTL_HOURS` (24), `IDEMPOTENCY_LOCK_TIMEOUT_SECONDS` (60).
 
 ## Replica (optional read scaling)
 
@@ -198,9 +243,11 @@ For a separate or managed PostgreSQL standby, point the same env vars at it — 
 kambhaau-django/
 ├── api/            views, serializers, permissions, middleware, exceptions, urls
 ├── catalog/        models, custom managers, ids, seed data, migrations, commands
-├── config/         settings/{base,local,test,production,integration}, routers, urls, wsgi/asgi
-├── services/       optimizer, search_service, search_cache, matcher, privacy, ingest, job_store, geo, meili, osrm_client
-├── tests/          174 unit/functional tests + tests/integration/ (7 opt-in PG tests)
+├── outbox/         OutboxEvent model/manager, relay, publish_outbox command, migration
+├── idempotency/    IdempotencyRecord model/manager, IdempotentWriteMixin, migration
+├── config/         settings/{base,local,test,production,integration}, celery, routers, urls, wsgi/asgi
+├── services/       optimizer, search_service, search_cache, matcher, privacy, ingest, job_store, geo, meili, osrm_client, maintenance, tasks
+├── tests/          241 unit/functional tests + tests/integration/ (7 opt-in PG tests)
 ├── docs/           architecture, api-contract, deployment, performance
 ├── ops/            api entrypoint, postgres Dockerfile/init/replica entrypoint
 ├── scripts/        deploy.sh, server-bootstrap.sh
@@ -212,7 +259,7 @@ kambhaau-django/
 ## Testing
 
 ```sh
-.venv/bin/python -m pytest -q                 # 174 passed, 7 skipped (181 collected)
+.venv/bin/python -m pytest -q                 # 241 passed, 7 skipped (248 collected)
 .venv/bin/python -m pytest tests/test_api.py -q
 DJANGO_SETTINGS_MODULE=config.settings.test .venv/bin/python manage.py check
 ALLOW_INSECURE_DEV=true DJANGO_SETTINGS_MODULE=config.settings.local .venv/bin/python manage.py check
@@ -223,7 +270,9 @@ DJANGO_SETTINGS_MODULE=config.settings.production \
   .venv/bin/python manage.py check
 ```
 
-The default suite uses pytest-django with in-memory SQLite, real rows from factories in `tests/conftest.py`, fake Redis GEO/Meili clients, a closed OSRM path and an autouse cache reset — no external services or network.
+The default suite uses pytest-django with in-memory SQLite, real rows from factories in `tests/conftest.py`, fake Redis GEO/Meili clients, a closed OSRM path and an autouse cache reset — no external services or network. Celery runs eagerly with a `memory://` broker, and outbox relay tests patch task dispatch and pass explicit timestamps, so no Redis/RabbitMQ/Celery worker is started.
+
+New/updated coverage in this pass: `tests/test_outbox.py` (15: dedupe enqueue, claim leases/timeouts, backoff/dead-letter, relay retries, `publish_outbox` single-pass/loop/signals, outbox purge) · `tests/test_tasks.py` (20: async ingest staging/relay/worker/retries/idempotency, geo sync, retention task, Celery routes/beat config) · `tests/test_idempotency.py` (24: replay/conflict/in-progress/stale takeover/rollback/validation/auth/purge plus manager semantics) · `tests/test_settings.py` (30: Celery/outbox/idempotency env defaults, RabbitMQ swap, pinned test settings) · `tests/test_purge_ingest_jobs.py` (5: stuck processing/stuck-minutes) · `tests/test_api.py` (26: all endpoint success/error bodies now asserted through the envelope helpers, envelope key order, plus the previous contract tests; note `tests/test_ingest.py` (29) and `tests/test_tasks.py`/`tests/test_idempotency.py` were updated for the envelope). `tests/conftest.py` adds `envelope`, `success_data` and `error_data` helpers asserting `success/data/error/meta` on every checked response.
 
 ### PostgreSQL integration tests (opt-in, not run by default)
 
@@ -251,20 +300,17 @@ DJANGO_SETTINGS_MODULE=config.settings.integration \
 - **CI** (`.github/workflows/ci.yml`): installs dev requirements via `uv`, runs `manage.py check` for test/local-dev/production (dummy env), `pytest`, `bash -n` on deploy scripts, and `docker compose config` for default, replica and caddy profiles.
 - **Deploy** (`.github/workflows/deploy.yml`): SSHes with a pinned `known_hosts`/key to fetch and check out the exact `github.sha` detached, then runs idempotent `scripts/deploy.sh`; optional `APP_URL` health check.
 - **Release** (`.github/workflows/release.yml`): python-semantic-release v9 turns Conventional Commits into semver/CHANGELOG/tag/GitHub Release on `main` (`fix`/`perf` patch, `feat` minor, breaking major at ≥1.0, otherwise no release for docs/chore/ci/test/refactor/build/style).
-- **Retention cron:** `manage.py purge_ingest_jobs` marks stale `pending`/`processing` jobs failed, deletes failed/completed jobs older than `--older-than-days` (14) and `needs_review` jobs older than `--needs-review-days` (30); committed prices/history survive.
-
-  ```cron
-  0 3 * * * cd /opt/kambhaau-django && docker compose exec -T web python manage.py purge_ingest_jobs --older-than-days 14 --needs-review-days 30 >> /var/log/kambhaau-purge.log 2>&1
-  ```
+- **Idempotency key hygiene:** expired `IdempotencyRecord` rows are removed by `purge_idempotency_task` hourly; records are keyed by `(scope, key)` and store request hash + replayable 2xx response only (no credentials). Do not put secrets in `Idempotency-Key` values; they are stored with the record.
+- **Scheduled maintenance (Celery beat):** `worker` consumes queues `ingest,indexing,maintenance`; `beat` runs `purge_ingest_jobs_task` daily 03:00 UTC, `purge_outbox_task` daily 03:15 UTC (published rows older than `OUTBOX_RETENTION_DAYS=7`, dead-lettered rows older than `OUTBOX_FAILED_RETENTION_DAYS=30`; pending/in-progress rows are never purged) and `purge_idempotency_task` hourly at :30 (expired `Idempotency-Key` rows). `purge_ingest_jobs` marks stale `pending` jobs and `processing` jobs older than `INGEST_STUCK_MINUTES` (default 15 min; `--stuck-minutes`) failed, deletes failed/completed jobs older than `--older-than-days` (14) and `needs_review` jobs older than `--needs-review-days` (30); committed prices/history survive. The management command remains runnable manually (`docker compose exec web python manage.py purge_ingest_jobs`).
 - **Full runbook** (repo setup, SSH key, server bootstrap, `.env`, DNS/TLS, secrets/vars, replica operations, rollback, troubleshooting): [`docs/deployment.md`](docs/deployment.md). **Status:** deployment files were authored and locally validated (YAML parse, `bash -n`, `docker compose config`, `manage.py check`); the repository is prepared for portfolio review, and deploys/releases run via GitHub Actions when their secrets/variables are configured.
 
 ## Docs index
 
 | Document | What is inside |
 | --- | --- |
-| [`docs/architecture.md`](docs/architecture.md) | System context, container view, module map, data model + ER diagram, index rationale, request sequence diagrams, optimizer cost model, search/geo, replica/consistency, concurrency, security, performance, testing, decisions, glossary |
-| [`docs/api-contract.md`](docs/api-contract.md) | Endpoint shapes, validation rules, error envelope and status codes, ingestion/confirm rules, ID/database/replica contract |
-| [`docs/deployment.md`](docs/deployment.md) | CI/deploy/release workflows, server bootstrap, `.env`, DNS/Caddy TLS, replica bring-up/promotion, retention cron, rollback and troubleshooting |
+| [`docs/architecture.md`](docs/architecture.md) | System context, container view (web/worker/beat/relay), module map, data model + ER diagram, index rationale, request sequence diagrams, transactional outbox + Celery section, Idempotency-Key flow, optimizer cost model, search/geo, replica/consistency, concurrency, security, performance, testing, decisions, glossary |
+| [`docs/api-contract.md`](docs/api-contract.md) | Uniform response envelope, endpoint shapes, validation rules, error codes/statuses, async ingestion/confirm rules, Idempotency-Key contract, ID/database/replica contract |
+| [`docs/deployment.md`](docs/deployment.md) | CI/deploy/release workflows, server bootstrap, `.env`, DNS/Caddy TLS, worker/beat/relay operations, broker/RabbitMQ swap, replica bring-up/promotion, maintenance schedule, rollback and troubleshooting |
 | [`docs/performance.md`](docs/performance.md) | Benchmark methodology, full rate sweep, per-endpoint latencies, CPU/memory saturation analysis, caveats |
 
 ## Design decisions / engineering notes
@@ -274,15 +320,20 @@ DJANGO_SETTINGS_MODULE=config.settings.integration \
 - **Async replica with safe fallback:** discovery reads offload to the standby; writes never do, and connection errors retry once on primary. The benchmark showed the replica becoming the hottest CPU container — read scaling is real, not theoretical.
 - **Privacy-first ingestion by construction:** raw uploads stay in request memory (pre-parse body cap; never persisted), only redacted item dicts are stored, and confirm is concurrency-safe with one-time commit markers.
 - **Measured, documented performance:** results come from a k6 workload plus CPU/memory sampling run locally (harness intentionally not distributed); claims in the docs are tied to recorded evidence in `docs/performance.md`.
-- **Deterministic tests:** no external services in the default suite; fakes for Redis/Meili and a closed OSRM path; PostgreSQL integration tests are explicit opt-in.
+- **Transactional outbox + Celery, not dual writes:** the domain row (job/shop) and its outbox event commit in one database transaction; a relay dispatches outside the transaction, retries with `2^attempts` backoff and dead-letters after 5 attempts. Redis DB 1 is the zero-extra-service default broker; `CELERY_BROKER_URL` swaps to RabbitMQ without code changes (Redis-only `visibility_timeout` is omitted automatically). Local/test default to eager inline delivery so the suite and runserver need no broker.
+- **Idempotency-Key as a reusable primitive:** generic operation-scoped records (`scope`, `key`, request SHA-256, stored 2xx response, expiry) in the same transaction as business writes; replay returns the stored response with `Idempotency-Replayed: true`, conflicts/in-progress return 409 with dedicated codes. Applied to the three important write endpoints; the same table/mixin extends to future order/stock/payment-style APIs (none exist here).
+- **Uniform response envelope:** every `/api/v1` response uses `{"success", "data", "error", "meta"}` from one helper (`api/responses.py`) so clients parse one shape for success and all error families; endpoint payloads live unchanged under `data`, health probes stay plain. The trade-off is a breaking 0.x shape change from the earlier flat bodies.
+- **Deterministic tests:** no external services in the default suite; fakes for Redis/Meili and a closed OSRM path; outbox/task tests patch dispatch and pass explicit timestamps; PostgreSQL integration tests are explicit opt-in.
 
 ## Status and limitations
 
 - Synthetic pilot dataset only: 150 staples, 10 shops, 1500 deterministic prices (`catalog/pilot_seed.json` holds stable UUIDv7 IDs). No real merchant data.
 - Auth is the MVP `X-Admin-Token` operator gate plus internal demo submitter for ingestion; no phone/OTP auth, no rate limiting/throttling yet. `GET /api/v1/ingest/jobs/{job_id}` relies on UUID capability semantics.
-- Ingestion extraction runs inline in the request process (jobs are DB rows); there is no background queue/worker, so a crash mid-request can leave a stale `pending`/`processing` row (cleaned by `purge_ingest_jobs`). Live Gemini/Whisper adapters are not implemented.
+- Ingestion validation, catalog matching and persistence run in a Celery worker after the request stages redacted candidates and commits a pending job + outbox event. The deterministic extractor (JSON/transcript parsing) still runs in the request because raw upload bytes are never persisted; a future ASR/OCR adapter would need a private upload-storage step. Live Gemini/Whisper adapters are not implemented. Transient worker errors retry 3 times with backoff; a job left `processing` is re-runnable on redelivery and is marked failed by the retention purge once older than `INGEST_STUCK_MINUTES` (15). Redis/worker delivery is at-least-once: tasks are idempotent; outbox rows are retained 7 days (published) / 30 days (dead-lettered).
+- Background processing was verified with deterministic unit tests (patched dispatch, eager mode), `manage.py check`, migrations check and `docker compose config`; no live Redis broker, Celery worker/beat/relay or RabbitMQ instance was run in this pass.
+- Idempotency records replay for `IDEMPOTENCY_TTL_HOURS` (24) and are purged hourly; a client retry after expiry executes again. In-progress leases older than `IDEMPOTENCY_LOCK_TIMEOUT_SECONDS` (60) may be taken over by the same request. Multipart uploads and the read-only endpoints are not wrapped (uploads can be extended later using a file hash). Records are for retry safety, not authentication or payment capture; no payments/orders/stock exist in this project.
 - Meilisearch and Redis GEO are opt-in derived read indexes (defaults off); OSRM is opt-in with Haversine fallback. No automated dependency vulnerability scan/lockfile yet.
-- PostgreSQL integration tests (7) and the benchmark harness are not part of CI (the harness is not distributed); benchmark numbers come from a shared 8-logical-CPU developer host with k6 co-located, so treat them as indicative, not a production SLA.
+- PostgreSQL integration tests (7) and the benchmark harness are not part of CI (the harness is not distributed); benchmark numbers come from a shared 8-logical-CPU developer host with k6 co-located and predate the worker/beat/relay containers, so treat them as indicative, not a production SLA.
 - Repository is prepared for portfolio review; nothing has been deployed or hosted yet — deploy/release workflows run via GitHub Actions when configured.
 
-**Roadmap:** real phone/OTP auth and per-user authorization; live transcription/extraction adapters and Celery/ARQ workers; Redis-backed job/rate limit state; PgBouncer and Patroni-style failover, multiple read replicas; nearby-price materialization/vector search using the existing `VECTOR(768)` + HNSW schema; dependency scanning/lockfile, richer metrics/tracing, OpenAPI export, and API versioning policy. Frontend/PWA is out of scope.
+**Roadmap:** real phone/OTP auth and per-user authorization; live transcription/extraction adapters behind the worker pipeline; managed RabbitMQ / HA broker option and outbox relay metrics/alerts; idempotency wrappers for future order/stock/payment-style APIs; Redis-backed rate-limit state; PgBouncer and Patroni-style failover, multiple read replicas; nearby-price materialization/vector search using the existing `VECTOR(768)` + HNSW schema; dependency scanning/lockfile, richer metrics/tracing, OpenAPI export, and API versioning policy. Frontend/PWA is out of scope.

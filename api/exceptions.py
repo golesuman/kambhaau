@@ -20,6 +20,8 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import exception_handler as drf_exception_handler
 
+from api.responses import error_payload
+
 _HTTP_ERROR_CODES = {
     401: "unauthorized",
     403: "forbidden",
@@ -41,14 +43,15 @@ def error_envelope(
     status_code: int,
     message: str,
     details: list[dict[str, str]] | None = None,
+    *,
+    code: str | None = None,
 ) -> dict[str, Any]:
-    return {
-        "error": {
-            "code": error_code_for_status(status_code),
-            "message": message or f"HTTP {status_code}",
-            "details": details or [],
-        }
-    }
+    """Standard error envelope shared by DRF, middleware and Django handlers."""
+    return error_payload(
+        code or error_code_for_status(status_code),
+        message or f"HTTP {status_code}",
+        details,
+    )
 
 
 class ServiceUnavailable(drf_exceptions.APIException):
@@ -122,7 +125,14 @@ def error_envelope_handler(exc: Exception, context: dict) -> Response | None:
         message = "; ".join(str(item) for item in data)
     else:
         message = str(data)
-    return Response(error_envelope(status_code, message), status=status_code)
+    # APIExceptions may override the status-derived code (e.g. the two 409
+    # idempotency errors); every other error keeps the contract's code table.
+    return Response(
+        error_envelope(
+            status_code, message, code=getattr(exc, "error_code", None)
+        ),
+        status=status_code,
+    )
 
 
 def bad_request_view(request: Any, exception: Exception | None = None) -> JsonResponse:
