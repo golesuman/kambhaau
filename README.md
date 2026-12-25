@@ -270,9 +270,9 @@ Compose demo and `.env.production.example` for production placeholders).
 | `POSTGRES_REPLICA_HOST_PORT` | `5433` | Compose loopback port for the demo standby |
 | `POSTGRES_REPLICATION_USER` / `POSTGRES_REPLICATION_PASSWORD` | `replicator` / required in Compose | streaming replication role created on first primary init; password must not contain `:` or newlines |
 | `ENABLE_REPLICA` | `0` | read by `scripts/deploy.sh` (env or server `.env`) to add `--profile replica` |
-| `DB_POOL_ENABLED` / `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` / `DB_POOL_TIMEOUT_SECONDS` | `true` / 5 / 5 / 30 | psycopg3 pool per connection alias/worker |
+| `DB_POOL_ENABLED` / `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` / `DB_POOL_TIMEOUT_SECONDS` | `true` / 5 / 5 / 30 | psycopg3 pool (`psycopg[binary,pool]`) per connection alias/worker; when enabled, `CONN_MAX_AGE` is forced to `0` because Django's psycopg pool rejects persistent connections |
 | `DB_REPLICA_POOL_SIZE` / `DB_REPLICA_MAX_OVERFLOW` | primary values | pool for the replica alias |
-| `CONN_MAX_AGE` | `60` | seconds |
+| `CONN_MAX_AGE` | `60` | seconds; honoured only when `DB_POOL_ENABLED=false` (ignored/forced to `0` with pooling) |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis GEO index when enabled |
 | `GEO_BACKEND` | `postgres` | `postgres` (PostGIS) or `redis` (derived GEO index, fallback to PostGIS) |
 | `REDIS_GEO_KEY` / `REDIS_GEO_TIMEOUT_SECONDS` | `kambhaau:shops:geo` / `0.2` | Redis GEO key + timeout |

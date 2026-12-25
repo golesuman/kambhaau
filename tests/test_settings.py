@@ -87,6 +87,17 @@ def test_build_databases_without_replica_has_only_default() -> None:
         "max_size": 10,
         "timeout": 30.0,
     }
+    # Django's psycopg pool rejects persistent connections (CONN_MAX_AGE > 0).
+    assert default["CONN_MAX_AGE"] == 0
+
+
+def test_build_databases_without_pool_honours_conn_max_age() -> None:
+    databases = build_databases(
+        {"DB_POOL_ENABLED": "false", "CONN_MAX_AGE": "45", "POSTGRES_PASSWORD": "x"}
+    )
+    default = databases["default"]
+    assert "pool" not in default["OPTIONS"]
+    assert default["CONN_MAX_AGE"] == 45
 
 
 def test_build_databases_replica_falls_back_to_primary_settings() -> None:

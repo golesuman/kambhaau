@@ -113,10 +113,14 @@ def build_databases(environ: Mapping[str, str] | None = None) -> dict[str, dict]
         }
 
     options: dict[str, object] = {"options": "-c pg_trgm.similarity_threshold=0.25"}
-    if _env_flag(env, "DB_POOL_ENABLED", True):
+    pool_enabled = _env_flag(env, "DB_POOL_ENABLED", True)
+    if pool_enabled:
         options["pool"] = _pool_options(env, "DB_POOL_SIZE", "DB_MAX_OVERFLOW")
 
-    conn_max_age = int(env.get("CONN_MAX_AGE", "60"))
+    # Django's psycopg pool rejects persistent connections (CONN_MAX_AGE > 0).
+    # The pool itself keeps connections alive, so CONN_MAX_AGE is forced to 0
+    # when pooling is enabled; without pooling the env value is honoured.
+    conn_max_age = 0 if pool_enabled else int(env.get("CONN_MAX_AGE", "60"))
     databases: dict[str, dict] = {
         "default": {
             "ENGINE": engine,
