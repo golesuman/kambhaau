@@ -1,6 +1,45 @@
 # CHANGELOG
 
 
+## v0.2.0 (2026-12-25)
+
+### Bug Fixes
+
+- **api**: Fix integration envelope assertions, eager dispatch ordering and non-finite staging
+  ([`f1a0740`](https://github.com/golesuman/kambhaau/commit/f1a074014b0ac8e46f1cdffb212a15fa271c85fa))
+
+Unwrap the response envelope in opt-in PostgreSQL integration assertions, defer eager outbox
+  dispatch inside IdempotentWriteMixin until the outer transaction commits, replace non-finite
+  staged JSON numbers with a JSON-safe sentinel the worker rejects, expose Idempotency-Replayed via
+  CORS, and correct envelope/chunked-upload docs.
+
+- **outbox**: Harden eager dispatch, purge retention and idempotency guards
+  ([`8188562`](https://github.com/golesuman/kambhaau/commit/8188562b81b7cd26bb45b733bf7e91ebcce91442))
+
+Align local eager propagation with tests, catch eager relay failures after commit, enforce completed
+  idempotency updates, restrict staged candidates to flat scalars, engage Idempotency-Key only on
+  POST, age outbox retention by published_at/failed_at, force non-eager production, and make dedupe
+  enqueue concurrency-safe.
+
+### Features
+
+- **outbox**: Add transactional outbox, Celery workers, idempotency and API envelope
+  ([`e44805d`](https://github.com/golesuman/kambhaau/commit/e44805d81b494aa8e5d73237a39641231bcd852c))
+
+Add the outbox app with a multi-relay safe claim/backoff/dead-letter relay and publish_outbox loop
+  command; Celery app, queues, beat purges, worker tasks for async ingestion and Redis GEO sync, and
+  worker/beat/relay Compose services. Uploads register a pending job plus outbox row in one
+  transaction and the worker finishes extraction asynchronously (local/test eager default).
+
+Add the idempotency app (IdempotencyRecord, claim/complete/purge, IdempotentWriteMixin) for
+  Idempotency-Key replay on prices/manual, shops and ingest confirm, with typed StrEnum outcomes and
+  frozen RelayCounts/AttemptResult/ClaimResult dataclasses.
+
+Standardize every /api/v1 response on the success/data/error/meta envelope (health stays plain),
+  store/replay the full envelope in idempotency records, and update tests (241 passed, 7 skipped)
+  and docs.
+
+
 ## v0.1.0 (2026-12-25)
 
 ### Bug Fixes
