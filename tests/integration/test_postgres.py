@@ -357,7 +357,11 @@ def test_seed_staples_real_run_and_api_reads(client) -> None:
         {"q": "chaamal", "lat": 27.67, "lng": 85.32, "radius_km": 3.0, "limit": 10},
     )
     assert search.status_code == 200
-    results = search.json()["results"]
+    search_payload = search.json()
+    assert search_payload["success"] is True
+    assert search_payload["error"] is None
+    assert search_payload["meta"] == {}
+    results = search_payload["data"]["results"]
     assert results[0]["score"] >= 0.25
     rice_result = next(
         result for result in results if result["name_en"] == "Jeera Masino Rice"
@@ -368,7 +372,11 @@ def test_seed_staples_real_run_and_api_reads(client) -> None:
         "/api/v1/shops/nearby", {"lat": 27.67, "lng": 85.32, "radius_km": 3.0}
     )
     assert nearby.status_code == 200
-    shops = nearby.json()["shops"]
+    nearby_payload = nearby.json()
+    assert nearby_payload["success"] is True
+    assert nearby_payload["error"] is None
+    assert nearby_payload["meta"] == {}
+    shops = nearby_payload["data"]["shops"]
     assert len(shops) >= 3
     distances = [shop["distance_km"] for shop in shops]
     assert distances == sorted(distances)

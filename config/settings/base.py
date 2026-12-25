@@ -184,6 +184,7 @@ CORS_ALLOWED_ORIGINS = list(
 )
 CORS_ALLOW_METHODS = ["GET", "POST", "OPTIONS"]
 CORS_ALLOW_HEADERS = ["content-type", "x-admin-token", "idempotency-key"]
+CORS_EXPOSE_HEADERS = ["Idempotency-Replayed"]
 CORS_ALLOW_CREDENTIALS = False
 
 # --- KamBhaau runtime configuration -----------------------------------------

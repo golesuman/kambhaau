@@ -1,10 +1,14 @@
-"""Uniform error envelope for every API error, including DRF validation errors.
+"""Uniform API envelope for every error, including DRF validation errors.
 
-Envelope: ``{"error": {"code", "message", "details": [{"field", "reason"}]}}``.
+Envelope::
 
-FastAPI returned 422 for request validation. DRF raises ``ValidationError``
-with HTTP 400, so the handler maps it to 422 and the original code table to
-keep the contract identical.
+    {"success": false, "data": null,
+     "error": {"code": "...", "message": "...", "details": [{"field", "reason"}]},
+     "meta": {}}
+
+HTTP status codes and the ``error`` code/message/details values keep the
+original contract. DRF raises ``ValidationError`` with HTTP 400, so the handler
+maps it to 422 and the original code table.
 """
 
 from __future__ import annotations

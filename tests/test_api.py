@@ -838,6 +838,17 @@ def test_every_api_endpoint_uses_the_envelope(client) -> None:
     assert client.get("/health").json() == {"status": "ok"}
 
 
+def test_cors_exposes_idempotency_replayed_header(client, settings) -> None:
+    assert settings.CORS_EXPOSE_HEADERS == ["Idempotency-Replayed"]
+    response = client.get(
+        "/api/v1/search",
+        {"q": "no-such-item"},
+        HTTP_ORIGIN="http://localhost:5173",
+    )
+    assert response.status_code == 200
+    assert "idempotency-replayed" in response["access-control-expose-headers"].lower()
+
+
 def test_cors_preflight_allows_only_contract_headers(client) -> None:
     response = client.options(
         "/api/v1/search",

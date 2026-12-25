@@ -7,9 +7,12 @@ requests whose ``Content-Length`` exceeds ``MAX_REQUEST_BODY_BYTES`` with the
 requests never reach multipart parsing or disk spooling.
 
 Requests without ``Content-Length`` (chunked transfer encoding) cannot be
-screened from headers; Django's ``DATA_UPLOAD_MAX_MEMORY_SIZE`` (mapped to 413
-by ``handler400``) and the in-view ``MAX_UPLOAD_BYTES`` check remain the
-backstop for those.
+screened from headers. JSON/form bodies over Django's
+``DATA_UPLOAD_MAX_MEMORY_SIZE`` still raise ``RequestDataTooBig``, mapped to 413
+by ``handler400``. On Django 5.2 a chunked *multipart* request without a
+Content-Length is parsed as an empty POST/FILES (no 413 and no spool); ingest
+views then return the normal 422 missing-file validation error. The in-view
+``MAX_UPLOAD_BYTES`` check applies only to accepted files that were read.
 """
 
 from __future__ import annotations

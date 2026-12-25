@@ -415,6 +415,63 @@ def test_complete_updating_zero_rows_rolls_back_business_writes(
     assert PriceHistory.objects.count() == 0
 
 
+class _GeoSpy:
+    def __init__(self) -> None:
+        self.added: list[tuple] = []
+
+    def add_shop(self, *args) -> None:
+        self.added.append(args)
+
+
+def test_idempotent_shop_create_dispatches_geo_sync_once_after_commit(
+    client, settings, monkeypatch
+) -> None:
+    settings.GEO_BACKEND = "redis"
+    geo = _GeoSpy()
+    monkeypatch.setattr("services.geo.get_shop_geo_index", lambda: geo)
+    body = _shop_body(name="Deferred Geo Shop")
+
+    first = _post_shop(client, body, key="deferred-geo-key")
+    assert first.status_code == 201
+    assert len(geo.added) == 1
+    assert geo.added[0][1] == "Deferred Geo Shop"
+    assert Shop.objects.count() == 1
+    assert OutboxEvent.objects.count() == 1
+    assert OutboxEvent.objects.get().published_at is not None
+
+    replay = _post_shop(client, body, key="deferred-geo-key")
+    assert replay.status_code == 201
+    assert replay[REPLAY_HEADER] == "true"
+    assert len(geo.added) == 1  # replay does not dispatch again
+    assert Shop.objects.count() == 1
+    assert OutboxEvent.objects.count() == 1
+
+
+def test_failed_idempotency_complete_does_not_dispatch_geo_before_rollback(
+    client, settings, monkeypatch
+) -> None:
+    settings.GEO_BACKEND = "redis"
+    geo = _GeoSpy()
+    monkeypatch.setattr("services.geo.get_shop_geo_index", lambda: geo)
+
+    def not_completed(self, record_id, **kwargs):
+        return 0
+
+    monkeypatch.setattr(
+        "idempotency.managers.IdempotencyRecordQuerySet.complete",
+        not_completed,
+    )
+    with pytest.raises(RuntimeError, match="was not completed"):
+        _post_shop(client, _shop_body(name="Rolled Back Geo Shop"), key="rollback-geo-key")
+
+    # The handler queued eager dispatch, but the outer atomic rolled back, so
+    # no side effect (not even optional Redis GEO) may have run.
+    assert geo.added == []
+    assert Shop.objects.count() == 0
+    assert OutboxEvent.objects.count() == 0
+    assert IdempotencyRecord.objects.count() == 0
+
+
 # --- auth/permission failures never create records --------------------------
 def test_admin_403_does_not_create_a_record(client, settings) -> None:
     settings.ADMIN_TOKEN = "secret-admin-token"

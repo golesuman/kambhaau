@@ -16,7 +16,10 @@ Flow for a protected POST endpoint when the header is present:
 4. In one transaction on the write DB: claim ``(scope, key)``; replay a completed
    row (header ``Idempotency-Replayed: true``, handler not executed); raise 409
    for a different fingerprint or a fresh in-progress lease; otherwise run the
-   handler, store a 2xx response and complete the row.
+   handler, store a 2xx response and complete the row. Eager outbox dispatch
+   requested by the handler (e.g. shop GEO sync) is deferred via
+   ``defer_outbox_dispatch`` until this atomic block commits and is dropped on
+   rollback.
 
 If the handler raises (validation/not-found/etc.) or returns a non-2xx
 response, the transaction rolls back, including the idempotency row, so the
@@ -44,6 +47,7 @@ from rest_framework.views import APIView
 from idempotency.enums import IdempotencyClaimOutcome, IdempotencyScope
 from idempotency.exceptions import IdempotencyConflict, IdempotencyInProgress
 from idempotency.models import IdempotencyRecord
+from outbox.relay import defer_outbox_dispatch
 
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 REPLAY_HEADER = "Idempotency-Replayed"
@@ -152,7 +156,11 @@ class IdempotentWriteMixin:
         ttl = timedelta(hours=settings.IDEMPOTENCY_TTL_HOURS)
         lock_timeout = timedelta(seconds=settings.IDEMPOTENCY_LOCK_TIMEOUT_SECONDS)
 
-        with transaction.atomic(using=write_db):
+        # Hold eager relay dispatches (Shop.register etc.) until this outer
+        # transaction has committed; a rolled-back request never reaches Redis.
+        with defer_outbox_dispatch() as deferred_dispatch, transaction.atomic(
+            using=write_db
+        ):
             claim = IdempotencyRecord.objects.claim(
                 scope=scope,
                 key=key,
@@ -188,6 +196,7 @@ class IdempotentWriteMixin:
             response = handler(request, *args, **kwargs)
             if not 200 <= response.status_code < 300:
                 # Only 2xx outcomes are stored; roll back claim with the request.
+                deferred_dispatch.cancel()
                 transaction.set_rollback(True, using=write_db)
                 return response
             completed = IdempotencyRecord.objects.complete(

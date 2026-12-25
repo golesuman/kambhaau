@@ -102,7 +102,9 @@ status→code map has no 400 entry, matching the original fallback).
 (`Request references an invalid or conflicting record`) with no SQL details.
 
 CORS: origins from `CORS_ORIGINS`; methods `GET, POST, OPTIONS`; allowed headers
-`Content-Type, X-Admin-Token, Idempotency-Key`; credentials disabled.
+`Content-Type, X-Admin-Token, Idempotency-Key`; exposed headers
+`Idempotency-Replayed` (`CORS_EXPOSE_HEADERS` so browser JS can read the replay
+marker); credentials disabled.
 
 ## Idempotency (`Idempotency-Key`)
 
@@ -142,10 +144,14 @@ Behaviour:
    must match exactly one in-progress row, otherwise the transaction is rolled
    back); commit. If the handler raises (validation/not-found/etc.) or returns a
    non-2xx status, the transaction rolls back including the idempotency row, so
-   the key is retryable. Only 2xx responses are stored/replayed.
+   the key is retryable. Only 2xx responses are stored/replayed. Handler-queued
+   eager outbox dispatch (e.g. Redis GEO sync from `Shop.register`) is deferred
+   until this outer transaction commits and is discarded on rollback, so a
+   rolled-back request never touches Redis/broker.
 4. **Replay**: same key + same fingerprint on a `completed` row returns the
    stored HTTP status and the full stored envelope body with header
-   `Idempotency-Replayed: true` and without running the handler again (no extra
+   `Idempotency-Replayed: true` (readable cross-origin via `CORS_EXPOSE_HEADERS`)
+   and without running the handler again (no extra
    `price_history` rows, trust bumps, shops or outbox events). The internal
    `committed_at` replay of confirm still applies underneath.
 5. **Conflict**: same key + different fingerprint (any scope) → `409` envelope
@@ -355,10 +361,13 @@ appends a `price_history` row. Both happen in one primary transaction.
   → MIME (415) → per-file size (`MAX_UPLOAD_BYTES`, 413). When
   `ALLOW_INSECURE_DEV=true`, `application/json` and `application/octet-stream`
   uploads are accepted in addition to the allowlists. Requests without
-  `Content-Length` (chunked) bypass the header gate; Django's
-  `DATA_UPLOAD_MAX_MEMORY_SIZE` (mapped to 413 by `handler400`) and the in-view
-  size check remain the backstop (chunked multipart bodies may spool to a
-  temporary file before that 413).
+  `Content-Length` (chunked) bypass the header gate. Django 5.2 handles them as
+  follows: chunked JSON/form bodies above `DATA_UPLOAD_MAX_MEMORY_SIZE` raise
+  `RequestDataTooBig` → 413 envelope (`handler400`); a chunked **multipart**
+  request with no `Content-Length` parses with empty `POST`/`FILES` (no 413 and
+  no spool), so the ingest view returns its normal 422 `validation_failed`
+  missing-file error. The in-view `MAX_UPLOAD_BYTES` check applies only to files
+  that were accepted into `request.FILES`.
 - **Asynchronous processing (outbox + Celery).** Jobs are persisted in the
   `ingestion_jobs` table (multi-worker safe): any Gunicorn worker can read or
   confirm a job created by another. Jobs reference an internal demo submitter
@@ -368,7 +377,12 @@ appends a `price_history` row. Both happen in one primary transaction.
     keeps only known flat scalar keys (nested lists/dicts and unknown client keys
     are dropped), pre-redacts string values, and stages the redacted candidate
     dicts on the pending job (`pending_input_json`, never returned by the API).
-    Raw upload bytes are never persisted or written to disk by the app.
+    Non-finite JSON numbers (`NaN`, `Infinity`, `-Infinity`, which Python's JSON
+    parser accepts) are replaced by the JSON-safe string sentinel `"NaN"` before
+    storage; the request still returns 202 pending and the worker rejects the
+    candidate as a non-finite number (job `failed`, `extraction failed:
+    ValueError`), so no non-finite value or invalid JSON is ever persisted. Raw
+    upload bytes are never persisted or written to disk by the app.
   - In one database transaction it inserts the `pending` job and an
     `outbox_events` row (`event_type="ingestion.requested"`,
     `aggregate_type="ingestion_job"`, `aggregate_id=job_id`,

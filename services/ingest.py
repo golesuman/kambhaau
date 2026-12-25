@@ -167,6 +167,10 @@ _STAGED_INPUT_KEYS = (
 
 
 _DROP_STAGED_VALUE = object()
+# JSON-safe replacement for non-finite numbers (Python json.loads accepts
+# NaN/Infinity, but JSONField/databases reject them). The worker's _number()
+# converts this string to float('nan') and rejects it as non-finite.
+_NON_FINITE_NUMBER = "NaN"
 
 
 def _stage_value(value: Any) -> Any:
@@ -175,12 +179,16 @@ def _stage_value(value: Any) -> Any:
     The staged schema is intentionally flat (``str | int | float | bool |
     None``). Nested lists/dicts (which could carry arbitrary keys/PII) are
     dropped rather than persisted; the worker then rejects the incomplete item
-    as invalid input.
+    as invalid input. Non-finite floats (``NaN``/``Infinity``) become the JSON-
+    safe string sentinel ``"NaN"`` so storing the staged row never fails and
+    the worker rejects the candidate as a non-finite number.
     """
     if isinstance(value, str):
         return redact_pii(value)
-    if value is None or isinstance(value, (int, float, bool)):
+    if isinstance(value, bool) or value is None or isinstance(value, int):
         return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else _NON_FINITE_NUMBER
     return _DROP_STAGED_VALUE
 
 

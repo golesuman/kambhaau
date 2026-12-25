@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import timedelta
 
 import pytest
@@ -390,6 +391,73 @@ def test_worker_missing_job_is_a_noop() -> None:
         "status": "missing",
         "processed": False,
     }
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid_number"),
+    [
+        ("price_npr", float("nan")),
+        ("qty", float("inf")),
+        ("unit_value", float("-inf")),
+    ],
+)
+def test_upload_non_finite_json_numbers_stage_safely_and_fail_in_worker(
+    client, settings, monkeypatch, field, invalid_number
+) -> None:
+    dispatched: list[str] = []
+    monkeypatch.setattr(
+        "services.tasks.process_ingestion.delay",
+        lambda job_id: dispatched.append(job_id),
+    )
+    settings.CELERY_TASK_ALWAYS_EAGER = False
+    shop = make_shop("Non Finite Shop")
+    item = {
+        "raw_name": "Rice",
+        "normalized_name": "Rice",
+        "qty": 1,
+        "price_npr": 5.0,
+        "unit_value": None,
+        "unit_type": "kg",
+    }
+    item[field] = invalid_number
+    # Python json emits the non-standard NaN/Infinity tokens; json.loads accepts them.
+    payload = json.dumps([item]).encode()
+    assert any(token in payload.decode() for token in ("NaN", "Infinity"))
+
+    response = upload_voice(
+        client,
+        payload,
+        content_type="audio/webm",
+        name="note.webm",
+        shop_id=str(shop.id),
+    )
+
+    assert response.status_code == 202
+    job_id = success_data(response)["job_id"]
+    job = IngestionJob.objects.get(pk=job_id)
+    assert job.status == "pending"
+    staged = job.pending_input_json
+    expected = dict(item)
+    expected[field] = "NaN"  # JSON-safe non-finite sentinel
+    assert staged == [expected]
+    # Stored staging JSON is valid (no non-finite floats) and JSON-safe.
+    assert '"NaN"' in json.dumps(staged, allow_nan=False)
+    assert all(
+        not isinstance(value, float) or math.isfinite(value)
+        for entry in staged
+        for value in entry.values()
+    )
+
+    result = process_ingestion(job_id)
+
+    assert result == {"job_id": job_id, "status": "failed", "processed": True}
+    job.refresh_from_db()
+    assert job.status == "failed"
+    assert job.error_message == "extraction failed: ValueError"
+    assert job.raw_extracted_json == []
+    assert job.pending_input_json is None
+    assert ShopPrice.objects.count() == 0
+    assert PriceHistory.objects.count() == 0
 
 
 # --- Shop geo sync ----------------------------------------------------------

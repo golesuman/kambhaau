@@ -11,6 +11,9 @@ side must be idempotent, which the event handlers are.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -111,21 +114,32 @@ def publish_outbox_batch(
     )
 
 
-def schedule_outbox_dispatch() -> RelayCounts | None:
-    """Local/test deterministic dispatch: run one relay pass when eager.
+class _DeferredOutbox:
+    """Collects eager dispatch requests until the outermost transaction ends."""
 
-    Call this immediately *after* the producer transaction closes. In
-    production (``CELERY_TASK_ALWAYS_EAGER=false``) it is a no-op and the
-    ``relay`` process publishes the committed rows. In local/test
-    (``CELERY_TASK_ALWAYS_EAGER=true``) it dispatches inline, so no Redis,
-    broker or worker is required.
-    """
-    if not settings.CELERY_TASK_ALWAYS_EAGER:
-        return None
+    __slots__ = ("requested",)
+
+    def __init__(self) -> None:
+        self.requested = False
+
+    def request(self) -> None:
+        self.requested = True
+
+    def cancel(self) -> None:
+        """Do not dispatch (the surrounding transaction returned a rollback)."""
+        self.requested = False
+
+
+_deferred_dispatch: ContextVar[_DeferredOutbox | None] = ContextVar(
+    "outbox_deferred_dispatch", default=None
+)
+
+
+def _run_eager_relay() -> RelayCounts | None:
     try:
         return publish_outbox_batch()
     except Exception:
-        # The domain write + outbox row are already committed. A secondary
+        # The domain write + outbox row may already be committed. A secondary
         # failure while running the eager relay (e.g. transient DB error) must
         # not turn a committed request into a 500; the row stays pending for
         # the next eager pass or the production relay.
@@ -134,3 +148,47 @@ def schedule_outbox_dispatch() -> RelayCounts | None:
             exc_info=True,
         )
         return None
+
+
+@contextmanager
+def defer_outbox_dispatch() -> Iterator[_DeferredOutbox]:
+    """Hold eager relay calls until the code inside the ``with`` succeeds.
+
+    Wrap an outer database transaction (e.g. the idempotency claim/handler/
+    complete atomic). While active, :func:`schedule_outbox_dispatch` only marks
+    dispatch as requested; the eager relay pass runs once after the ``with``
+    block exits normally, so work queued by a handler that is later rolled back
+    never reaches Redis/broker. Exceptions discard the request; callers that
+    return a non-2xx response after rolling back must call ``cancel()``.
+    """
+    deferred = _DeferredOutbox()
+    token = _deferred_dispatch.set(deferred)
+    try:
+        yield deferred
+    except BaseException:
+        raise
+    else:
+        if deferred.requested:
+            _run_eager_relay()
+    finally:
+        _deferred_dispatch.reset(token)
+
+
+def schedule_outbox_dispatch() -> RelayCounts | None:
+    """Local/test deterministic dispatch: run one relay pass when eager.
+
+    Call this immediately *after* the producer transaction closes. In
+    production (``CELERY_TASK_ALWAYS_EAGER=false``) it is a no-op and the
+    ``relay`` process publishes the committed rows. In local/test
+    (``CELERY_TASK_ALWAYS_EAGER=true``) it dispatches inline, so no Redis,
+    broker or worker is required. When called inside :func:`defer_outbox_dispatch`
+    (the idempotency-enclosing outer transaction) the pass is deferred until
+    that outer block commits successfully; this returns ``None`` then.
+    """
+    if not settings.CELERY_TASK_ALWAYS_EAGER:
+        return None
+    deferred = _deferred_dispatch.get()
+    if deferred is not None:
+        deferred.request()
+        return None
+    return _run_eager_relay()
