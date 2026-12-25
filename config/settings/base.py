@@ -242,7 +242,8 @@ CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", "redis://localhost:6379/1")
 # Results are not consumed anywhere; keep the backend off unless explicitly set.
 CELERY_RESULT_BACKEND = os.getenv("CELERY_RESULT_BACKEND", "").strip() or None
 CELERY_TASK_IGNORE_RESULT = CELERY_RESULT_BACKEND is None
-# local.py defaults eager to true (no Redis/worker needed); test.py forces it.
+# local.py defaults eager to true (no Redis/worker needed); test.py forces it;
+# production.py forces it false (ignoring the env).
 CELERY_TASK_ALWAYS_EAGER = env_bool("CELERY_TASK_ALWAYS_EAGER", False)
 CELERY_TASK_EAGER_PROPAGATES = env_bool("CELERY_TASK_EAGER_PROPAGATES", False)
 CELERY_TASK_ACKS_LATE = True

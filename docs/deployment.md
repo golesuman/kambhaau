@@ -285,15 +285,15 @@ The default Compose stack runs three long-lived background services alongside
 | --- | --- | --- |
 | `CELERY_BROKER_URL` | `redis://redis:6379/1` | broker URL; Redis DB 1 is separate from the optional GEO index DB 0 |
 | `CELERY_RESULT_BACKEND` | empty → `None` | results are ignored (`CELERY_TASK_IGNORE_RESULT=True`) |
-| `CELERY_TASK_ALWAYS_EAGER` | `false` (Compose/production), `true` in local/test | local/test inline dispatch via the eager relay |
+| `CELERY_TASK_ALWAYS_EAGER` | `false` (Compose default; forced `false` by `config.settings.production` ignoring env), `true` in local/test | local/test inline dispatch via the eager relay |
 | `CELERY_WORKER_CONCURRENCY` | `2` | worker child processes (`--concurrency`) |
 | `OUTBOX_MAX_ATTEMPTS` | `5` | dispatch failures before dead-letter (`failed_at`) |
 | `OUTBOX_CLAIM_TIMEOUT_SECONDS` | `60` | relay claim lease; expiry lets another relay reclaim after a crash |
 | `OUTBOX_POLL_INTERVAL_SECONDS` | `1` | `publish_outbox --loop` poll interval |
 | `OUTBOX_BATCH_SIZE` | `100` | max rows claimed per relay pass |
 | `OUTBOX_MAX_BACKOFF_SECONDS` | `3600` | cap for `2^attempts` retry backoff |
-| `OUTBOX_RETENTION_DAYS` | `7` | delete published rows older than this (by `created_at`) |
-| `OUTBOX_FAILED_RETENTION_DAYS` | `30` | delete dead-lettered rows older than this (by `created_at`) |
+| `OUTBOX_RETENTION_DAYS` | `7` | delete published rows whose `published_at` is older than this |
+| `OUTBOX_FAILED_RETENTION_DAYS` | `30` | delete dead-lettered rows whose `failed_at` is older than this |
 | `INGEST_STUCK_MINUTES` | `15` | `processing` ingestion jobs older than this are failed by retention |
 | `IDEMPOTENCY_TTL_HOURS` | `24` | replay window / `expires_at` for `Idempotency-Key` records |
 | `IDEMPOTENCY_LOCK_TIMEOUT_SECONDS` | `60` | fresh in-progress lease window before stale takeover |
@@ -331,7 +331,7 @@ remain runnable manually.
 | Beat entry | Schedule | Task | What it does |
 | --- | --- | --- | --- |
 | `purge-ingest-jobs-daily` | daily 03:00 | `services.tasks.purge_ingest_jobs_task` | marks `pending` jobs older than 14 days failed; marks `processing` jobs older than `INGEST_STUCK_MINUTES` (15) failed; deletes failed/completed jobs older than 14 days (`created_at`) and `needs_review` jobs older than 30 days; committed prices/history stay in `shop_prices`/`price_history` |
-| `purge-outbox-daily` | daily 03:15 | `services.tasks.purge_outbox_task` | deletes published outbox rows older than `OUTBOX_RETENTION_DAYS` (7) and dead-lettered rows (`failed_at` set) older than `OUTBOX_FAILED_RETENTION_DAYS` (30); pending/retrying rows are never deleted |
+| `purge-outbox-daily` | daily 03:15 | `services.tasks.purge_outbox_task` | deletes published outbox rows whose `published_at` is older than `OUTBOX_RETENTION_DAYS` (7) and dead-lettered rows whose `failed_at` is older than `OUTBOX_FAILED_RETENTION_DAYS` (30); pending/retrying rows are never deleted |
 | `purge-idempotency-hourly` | hourly at :30 | `services.tasks.purge_idempotency_task` | deletes `idempotency_records` past `expires_at` |
 
 Manual fallback (idempotent; an immediate re-run reports zeros):

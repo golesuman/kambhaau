@@ -117,7 +117,9 @@ uploads) ignores it and is not wrapped.
 | `POST /api/v1/shops` | `shops.create` |
 | `POST /api/v1/ingest/jobs/{job_id}/confirm` | `ingest.confirm` |
 
-Header rules: optional; when present it must be 1–255 characters from
+Header rules: honoured only on `POST` (other methods follow the normal DRF
+route, so e.g. `PUT` with an invalid body and a key returns `405`, not `422`).
+Optional; when present it must be 1–255 characters from
 `[A-Za-z0-9._:-]`. Missing header → normal path. Present but empty/invalid →
 `422 validation_failed` with `details: [{"field": "Idempotency-Key", "reason":
 "..."}]`, no business writes and no record. The key is a client-chosen retry
@@ -136,10 +138,11 @@ Behaviour:
    confirm jobs (`/ingest/jobs/{job_id}/confirm`) conflicts rather than replaying
    another job's response.
 3. In **one transaction** on the primary: claim `(scope, key)`; run the handler;
-   store the 2xx response status/body; mark the record `completed`; commit. If
-   the handler raises (validation/not-found/etc.) or returns a non-2xx status,
-   the transaction rolls back including the idempotency row, so the key is
-   retryable. Only 2xx responses are stored/replayed.
+   store the 2xx response status/body; mark the record `completed` (the update
+   must match exactly one in-progress row, otherwise the transaction is rolled
+   back); commit. If the handler raises (validation/not-found/etc.) or returns a
+   non-2xx status, the transaction rolls back including the idempotency row, so
+   the key is retryable. Only 2xx responses are stored/replayed.
 4. **Replay**: same key + same fingerprint on a `completed` row returns the
    stored HTTP status and the full stored envelope body with header
    `Idempotency-Replayed: true` and without running the handler again (no extra
@@ -362,9 +365,10 @@ appends a `price_history` row. Both happen in one primary transaction.
   user (phone `0000000000`, role `shopper`), created lazily because `user_id` is
   NOT NULL.
   - The request decodes the in-memory upload with the deterministic extractor,
-    drops unknown keys, pre-redacts string values, and stages the redacted
-    candidate dicts on the pending job (`pending_input_json`, never returned by
-    the API). Raw upload bytes are never persisted or written to disk by the app.
+    keeps only known flat scalar keys (nested lists/dicts and unknown client keys
+    are dropped), pre-redacts string values, and stages the redacted candidate
+    dicts on the pending job (`pending_input_json`, never returned by the API).
+    Raw upload bytes are never persisted or written to disk by the app.
   - In one database transaction it inserts the `pending` job and an
     `outbox_events` row (`event_type="ingestion.requested"`,
     `aggregate_type="ingestion_job"`, `aggregate_id=job_id`,
@@ -395,9 +399,11 @@ appends a `price_history` row. Both happen in one primary transaction.
   - **Local/test eager mode:** `CELERY_TASK_ALWAYS_EAGER=true` (default in
     `config.settings.local` and `test`) runs one relay pass inline immediately
     after the transaction commits, so uploads reach `needs_review`/`failed`
-    before the 202 response returns and no Redis/worker is required. In
-    production (`false` in Compose) the row waits for the `relay` service and a
-    `worker`.
+    before the 202 response returns and no Redis/worker is required. An
+    exception in that eager relay pass (e.g. secondary DB failure) is logged and
+    the committed job + outbox row remain intact/pending; the request still
+    returns 202. Production forces `CELERY_TASK_ALWAYS_EAGER=false` (ignoring
+    env), so rows wait for the `relay` service and a `worker`.
 - The extractor accepts a JSON array of items (or `{"items": [...]}`). Passing
   upload bodies stay in request memory (`FILE_UPLOAD_MAX_MEMORY_SIZE` equals
   `MAX_REQUEST_BODY_BYTES`); the app never persists raw bytes. Only the redacted
@@ -460,8 +466,9 @@ appends a `price_history` row. Both happen in one primary transaction.
     `--needs-review-days`; committed prices/history remain in
     `shop_prices`/`price_history`. The same logic runs as Celery beat task
     `purge_ingest_jobs_task` daily at 03:00 UTC. Outbox retention
-    (`OUTBOX_RETENTION_DAYS=7` published, `OUTBOX_FAILED_RETENTION_DAYS=30`
-    dead-lettered rows, by `created_at`) and idempotency retention
+    (`OUTBOX_RETENTION_DAYS=7` published rows by `published_at`,
+    `OUTBOX_FAILED_RETENTION_DAYS=30` dead-lettered rows by `failed_at`; pending
+    and retrying rows are never purged) and idempotency retention
     (`IDEMPOTENCY_TTL_HOURS=24`) are separate beat tasks; pending outbox rows
     are never purged.
 
@@ -515,7 +522,7 @@ plus `outbox_events` (transactional outbox) and `idempotency_records`
   nullable `published_at`/`failed_at`/`claimed_at`, `attempts` (>= 0 check),
   `last_error`. Partial index `idx_outbox_pending_due` on
   `(available_at, created_at) WHERE published_at IS NULL AND failed_at IS NULL`
-  for relay claims; `idx_outbox_created_at` for retention cleanup. Pending
+  for relay claims; `idx_outbox_created_at` for row age/audit (retention filters terminal timestamps). Pending
   events are written in the same transaction as the domain change; claim/
   retry/dead-letter state lives in the row.
 - `idempotency/migrations/0001_initial.py` — portable `idempotency_records`

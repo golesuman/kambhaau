@@ -166,35 +166,44 @@ _STAGED_INPUT_KEYS = (
 )
 
 
-def _redact_value(value: Any) -> Any:
-    """Recursively redact strings in a staged JSON value before persistence."""
+_DROP_STAGED_VALUE = object()
+
+
+def _stage_value(value: Any) -> Any:
+    """Keep only flat scalar values; redact strings before persistence.
+
+    The staged schema is intentionally flat (``str | int | float | bool |
+    None``). Nested lists/dicts (which could carry arbitrary keys/PII) are
+    dropped rather than persisted; the worker then rejects the incomplete item
+    as invalid input.
+    """
     if isinstance(value, str):
         return redact_pii(value)
-    if isinstance(value, list):
-        return [_redact_value(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _redact_value(item) for key, item in value.items()}
-    return value
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    return _DROP_STAGED_VALUE
 
 
 def stage_candidates(payload: bytes) -> list[dict[str, Any]]:
     """Decode and pre-redact candidate items in the request process.
 
     The deterministic extractor only needs the in-memory upload bytes, which
-    never leave the request or get stored; so decoding happens here. Every
-    string value is redacted before the candidates are staged on the job row,
-    and only known keys are kept. Structural validation, PII redaction (again,
-    idempotently), catalog matching and persistence all run in the worker.
+    never leave the request or get stored; so decoding happens here. Only known
+    keys are kept, values are restricted to flat scalars with strings redacted,
+    and anything nested/unknown is dropped before staging on the job row.
+    Structural validation, PII redaction (again, idempotently), catalog matching
+    and persistence all run in the worker.
     """
     staged: list[dict[str, Any]] = []
     for raw in extract_candidates(payload):
-        staged.append(
-            {
-                key: _redact_value(raw[key])
-                for key in _STAGED_INPUT_KEYS
-                if key in raw
-            }
-        )
+        entry: dict[str, Any] = {}
+        for key in _STAGED_INPUT_KEYS:
+            if key not in raw:
+                continue
+            value = _stage_value(raw[key])
+            if value is not _DROP_STAGED_VALUE:
+                entry[key] = value
+        staged.append(entry)
     return staged
 
 

@@ -246,7 +246,7 @@ def test_local_celery_defaults_to_eager_redis_broker_and_localhost() -> None:
     assert values["CELERY_RESULT_BACKEND"] == "None"
     assert values["CELERY_TASK_IGNORE_RESULT"] == "True"
     assert values["CELERY_TASK_ALWAYS_EAGER"] == "True"
-    assert values["CELERY_TASK_EAGER_PROPAGATES"] == "False"
+    assert values["CELERY_TASK_EAGER_PROPAGATES"] == "True"
     assert values["CELERY_BROKER_TRANSPORT_OPTIONS"] == "{'visibility_timeout': 3600}"
     assert values["CELERY_TIMEZONE"] == "'UTC'"
     assert values["CELERY_TASK_ACKS_LATE"] == "True"
@@ -305,6 +305,15 @@ def test_production_celery_defaults_to_non_eager_with_redis_broker() -> None:
     assert values["CELERY_BROKER_TRANSPORT_OPTIONS"] == "{'visibility_timeout': 3600}"
     assert values["IDEMPOTENCY_TTL_HOURS"] == "24"
     assert values["IDEMPOTENCY_LOCK_TIMEOUT_SECONDS"] == "60"
+
+
+def test_production_forces_eager_off_ignoring_env() -> None:
+    values = _probe_settings_values(
+        "config.settings.production",
+        _prod_env(CELERY_TASK_ALWAYS_EAGER="true"),
+        ["CELERY_TASK_ALWAYS_EAGER"],
+    )
+    assert values["CELERY_TASK_ALWAYS_EAGER"] == "False"
 
 
 def test_production_celery_accepts_amqp_broker_env() -> None:

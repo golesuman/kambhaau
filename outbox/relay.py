@@ -122,4 +122,15 @@ def schedule_outbox_dispatch() -> RelayCounts | None:
     """
     if not settings.CELERY_TASK_ALWAYS_EAGER:
         return None
-    return publish_outbox_batch()
+    try:
+        return publish_outbox_batch()
+    except Exception:
+        # The domain write + outbox row are already committed. A secondary
+        # failure while running the eager relay (e.g. transient DB error) must
+        # not turn a committed request into a 500; the row stays pending for
+        # the next eager pass or the production relay.
+        logger.warning(
+            "outbox.eager_relay_failed; committed rows remain pending",
+            exc_info=True,
+        )
+        return None

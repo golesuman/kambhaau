@@ -94,6 +94,26 @@ def test_enqueue_is_idempotent_on_dedupe_key_and_allows_null_keys() -> None:
     assert OutboxEvent.objects.count() == 4
 
 
+def test_enqueue_dedupe_unique_conflict_is_caught_inside_outer_transaction() -> None:
+    from django.db import transaction
+
+    with transaction.atomic():
+        first = _enqueue(dedupe_key="tx-key", aggregate_id=new_uuid())
+        duplicate = _enqueue(
+            dedupe_key="tx-key",
+            aggregate_id=new_uuid(),
+            payload={"job_id": "other"},
+        )
+        assert duplicate.pk == first.pk
+        # The nested savepoint around the unique-conflict insert kept the
+        # caller's transaction usable: another insert still succeeds.
+        following = _enqueue(dedupe_key="tx-key-2")
+        assert OutboxEvent.objects.filter(pk=following.pk).exists()
+    assert OutboxEvent.objects.count() == 2
+    assert OutboxEvent.objects.get(pk=first.pk).payload == first.payload
+
+
+
 # --- Claim / lease semantics ------------------------------------------------
 def test_claim_batch_claims_only_due_unclaimed_rows_and_honours_timeout() -> None:
     due = _enqueue(available_at=T0 - timedelta(seconds=5))
@@ -436,10 +456,11 @@ def test_purge_outbox_task_deletes_only_expired_terminal_rows(settings) -> None:
 
     def make(*, age_days: int, published: bool = False, failed: bool = False) -> OutboxEvent:
         event = _enqueue()
+        terminal_at = now - timedelta(days=age_days)
         OutboxEvent.objects.filter(pk=event.pk).update(
-            created_at=now - timedelta(days=age_days),
-            published_at=now if published else None,
-            failed_at=now if failed else None,
+            created_at=terminal_at - timedelta(days=1),
+            published_at=terminal_at if published else None,
+            failed_at=terminal_at if failed else None,
         )
         return event
 

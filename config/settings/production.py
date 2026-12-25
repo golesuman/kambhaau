@@ -30,6 +30,9 @@ def _looks_like_placeholder(value: str) -> bool:
 
 DEBUG = False
 ALLOW_INSECURE_DEV = False
+# Production always runs the relay + Celery workers; never dispatch inline,
+# regardless of CELERY_TASK_ALWAYS_EAGER in the environment.
+CELERY_TASK_ALWAYS_EAGER = False
 
 if (
     not SECRET_KEY

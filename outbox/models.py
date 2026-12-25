@@ -52,7 +52,7 @@ class OutboxEvent(models.Model):
                 name="idx_outbox_pending_due",
                 condition=Q(published_at__isnull=True, failed_at__isnull=True),
             ),
-            # Retention cleanup: published/failed rows older than a cutoff.
+            # Row age / audit lookup (retention filters terminal timestamps).
             models.Index(fields=["created_at"], name="idx_outbox_created_at"),
         ]
 

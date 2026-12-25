@@ -380,6 +380,41 @@ def test_reused_key_with_different_price_owner_or_shop_conflicts(client) -> None
     assert PriceHistory.objects.count() == 1
 
 
+def test_non_post_with_idempotency_key_and_bad_body_returns_405(client) -> None:
+    response = client.put(
+        PRICES_URL,
+        {"not": "a price list"},
+        format="json",
+        headers={KEY_HEADER: "put-key"},
+    )
+    assert response.status_code == 405
+    assert error_data(response)["code"] == "method_not_allowed"
+    assert IdempotencyRecord.objects.count() == 0
+    assert ShopPrice.objects.count() == 0
+
+
+def test_complete_updating_zero_rows_rolls_back_business_writes(
+    client, monkeypatch
+) -> None:
+    shop = make_shop("Complete Guard Shop")
+    product = make_product("Complete Guard Rice", name_ne=None, aliases=[])
+
+    def not_completed(self, record_id, **kwargs):
+        return 0
+
+    monkeypatch.setattr(
+        "idempotency.managers.IdempotencyRecordQuerySet.complete",
+        not_completed,
+    )
+    with pytest.raises(RuntimeError, match="was not completed"):
+        _post_prices(client, _price_body(shop, product), key="complete-guard-key")
+
+    # The incomplete idempotency transition rolled back claim and price writes.
+    assert IdempotencyRecord.objects.count() == 0
+    assert ShopPrice.objects.count() == 0
+    assert PriceHistory.objects.count() == 0
+
+
 # --- auth/permission failures never create records --------------------------
 def test_admin_403_does_not_create_a_record(client, settings) -> None:
     settings.ADMIN_TOKEN = "secret-admin-token"

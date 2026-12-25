@@ -132,6 +132,53 @@ def test_image_upload_without_eager_also_stages_pending_job(client, settings, mo
     assert OutboxEvent.objects.filter(aggregate_id=job.id).count() == 1
 
 
+def test_eager_relay_failure_keeps_committed_request_successful(
+    client, monkeypatch, caplog
+) -> None:
+    shop = make_shop("Relay Failure Shop")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("secondary database failure")
+
+    monkeypatch.setattr("outbox.relay.publish_outbox_batch", boom)
+    with caplog.at_level("WARNING", logger="outbox.relay"):
+        response = upload_voice(client, transcript(), shop_id=str(shop.id))
+
+    # The job + outbox row committed before the eager pass; the relay failure is
+    # logged and the row stays pending instead of turning the request into a 500.
+    assert response.status_code == 202
+    job_id = success_data(response)["job_id"]
+    assert IngestionJob.objects.get(pk=job_id).status == "pending"
+    event = OutboxEvent.objects.get()
+    assert event.published_at is None
+    assert event.attempts == 0
+    assert "outbox.eager_relay_failed" in caplog.text
+
+
+def test_stage_candidates_drops_nested_and_unknown_values() -> None:
+    from services.ingest import stage_candidates
+
+    payload = json.dumps(
+        [
+            {
+                "raw_name": ["9841234567"],
+                "normalized_name": {"secret": "9841234567"},
+                "brand": {"nested": "9841234567"},
+                "unit_value": [1, 2],
+                "unit_type": "kg",
+                "qty": 1,
+                "price_npr": 10,
+                "metadata": {"phone": "9841234567"},
+                "note": "call 9841234567",
+            }
+        ]
+    ).encode()
+    staged = stage_candidates(payload)
+    # Only known flat scalar keys survive; nested values/unknown keys are dropped.
+    assert staged == [{"unit_type": "kg", "qty": 1, "price_npr": 10}]
+    assert "9841234567" not in json.dumps(staged)
+
+
 def test_upload_rolls_back_job_when_outbox_enqueue_fails(client, monkeypatch) -> None:
     shop = make_shop("Atomic Shop")
 

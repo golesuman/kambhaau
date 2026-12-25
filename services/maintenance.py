@@ -108,7 +108,7 @@ def purge_idempotency(*, now: datetime | None = None) -> int:
 
 
 def purge_outbox(*, now: datetime | None = None) -> dict[str, int]:
-    """Delete published/failed outbox rows past their retention windows."""
+    """Delete outbox rows past retention (published_at / failed_at cutoffs)."""
     from django.conf import settings
 
     from outbox.models import OutboxEvent

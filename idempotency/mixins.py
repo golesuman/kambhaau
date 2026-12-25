@@ -1,6 +1,9 @@
 """DRF mixin implementing the optional ``Idempotency-Key`` header.
 
-Flow for a protected write endpoint when the header is present:
+The header is only honoured on ``POST``; other methods take the normal DRF
+path (so e.g. ``PUT`` with a bad body and a key returns 405, not 422).
+
+Flow for a protected POST endpoint when the header is present:
 
 1. ``initial()`` runs first (authentication/permissions such as ``RequireAdmin``),
    so unauthorized or misconfigured requests never create a record.
@@ -126,10 +129,7 @@ class IdempotentWriteMixin:
                 )
             else:
                 handler = self.http_method_not_allowed
-            if (
-                request.method in ("GET", "HEAD", "OPTIONS", "TRACE")
-                or IDEMPOTENCY_HEADER not in request.headers
-            ):
+            if request.method != "POST" or IDEMPOTENCY_HEADER not in request.headers:
                 response = handler(request, *args, **kwargs)
             else:
                 response = self._dispatch_idempotent(request, handler, *args, **kwargs)
@@ -190,10 +190,15 @@ class IdempotentWriteMixin:
                 # Only 2xx outcomes are stored; roll back claim with the request.
                 transaction.set_rollback(True, using=write_db)
                 return response
-            IdempotencyRecord.objects.complete(
+            completed = IdempotencyRecord.objects.complete(
                 claim.record.pk,
                 response_status=response.status_code,
                 response_body=_json_safe(response.data),
                 now=timezone.now(),
             )
+            if completed != 1:
+                raise RuntimeError(
+                    f"idempotency record {claim.record.pk} was not completed "
+                    f"(updated {completed} rows); rolling back"
+                )
         return response

@@ -15,7 +15,14 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any, Iterable
 
-from django.db import DEFAULT_DB_ALIAS, connections, models, router, transaction
+from django.db import (
+    DEFAULT_DB_ALIAS,
+    IntegrityError,
+    connections,
+    models,
+    router,
+    transaction,
+)
 from django.db.models import Q
 from django.utils import timezone
 
@@ -71,10 +78,22 @@ class OutboxEventQuerySet(models.QuerySet):
         if dedupe_key is None:
             return self.using(alias).create(**values)
         values["dedupe_key"] = dedupe_key
-        event, _created = self.using(alias).get_or_create(
-            dedupe_key=dedupe_key, defaults=values
-        )
-        return event
+        last_error: IntegrityError | None = None
+        for _attempt in range(3):
+            try:
+                # Nested savepoint: a unique violation from a concurrent
+                # producer (or an already-present key) rolls back only this
+                # insert, leaving the caller's transaction usable.
+                with transaction.atomic(using=alias):
+                    return self.using(alias).create(**values)
+            except IntegrityError as exc:
+                last_error = exc
+            existing = self.using(alias).filter(dedupe_key=dedupe_key).first()
+            if existing is not None:
+                return existing
+        if last_error is not None:
+            raise last_error
+        return self.using(alias).get(dedupe_key=dedupe_key)
 
     # --- Relay side ---------------------------------------------------------
     def pending(self) -> "OutboxEventQuerySet":
@@ -206,19 +225,20 @@ class OutboxEventQuerySet(models.QuerySet):
     def purge_expired(
         self, *, published_before: datetime, failed_before: datetime
     ) -> dict[str, int]:
-        """Delete published/failed rows created before their retention cutoffs.
+        """Delete published/failed rows past their terminal-timestamp cutoffs.
 
-        Pending rows (never published, never dead-lettered) and rows in retry
-        backoff are never deleted here.
+        Published rows are aged by ``published_at``; dead-lettered rows by
+        ``failed_at``. Pending rows (never published, never dead-lettered) and
+        rows in retry backoff are never deleted here.
         """
         alias = self._write_db()
         published = self.using(alias).filter(
-            published_at__isnull=False, created_at__lt=published_before
+            published_at__isnull=False, published_at__lt=published_before
         )
         deleted_published = published.count()
         published.delete()
         failed = self.using(alias).filter(
-            failed_at__isnull=False, created_at__lt=failed_before
+            failed_at__isnull=False, failed_at__lt=failed_before
         )
         deleted_failed = failed.count()
         failed.delete()
