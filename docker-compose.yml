@@ -1,0 +1,185 @@
+# Single-VPS deployment stack for the KamBhaau Django API.
+# Demo-only defaults: copy .env.example to .env and replace every demo secret
+# before exposing this stack to the internet.
+#
+# Validate without starting anything:
+#   docker compose --env-file .env.example config --quiet
+#   docker compose --env-file .env.example --profile replica config --quiet
+#
+# Services:
+#   postgres-primary  PostgreSQL 16 + PostGIS + pg_trgm + pgvector + pg_uuidv7
+#   redis             optional derived indexes (Redis GEO read index)
+#   web               Django + DRF on Gunicorn (config.settings.production)
+#
+# Profiles (off by default):
+#   replica  postgres-replica, a streaming physical standby initialised with
+#            pg_basebackup. Enable together with POSTGRES_REPLICA_HOST=postgres-replica
+#            and ENABLE_REPLICA=1 in .env so the web app reads discovery data
+#            from the standby. Same-server demo only: not HA, not a backup.
+#   caddy    Caddy reverse proxy for HTTPS in front of web.
+
+x-app-env: &app-env
+  DJANGO_SETTINGS_MODULE: ${DJANGO_SETTINGS_MODULE:-config.settings.production}
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?set DJANGO_SECRET_KEY in .env}
+  DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1}
+  DJANGO_DEBUG: "false"
+  ALLOW_INSECURE_DEV: "false"
+  ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+  POSTGRES_USER: ${POSTGRES_USER:-kambhaau}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+  POSTGRES_DB: ${POSTGRES_DB:-kambhaau}
+  POSTGRES_HOST: ${POSTGRES_HOST:-postgres-primary}
+  POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+  POSTGRES_REPLICA_HOST: ${POSTGRES_REPLICA_HOST:-}
+  POSTGRES_REPLICA_PORT: ${POSTGRES_REPLICA_PORT:-5432}
+  POSTGRES_REPLICA_DB: ${POSTGRES_REPLICA_DB:-}
+  POSTGRES_REPLICA_USER: ${POSTGRES_REPLICA_USER:-}
+  POSTGRES_REPLICA_PASSWORD: ${POSTGRES_REPLICA_PASSWORD:-}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+  GEO_BACKEND: ${GEO_BACKEND:-postgres}
+  SEARCH_BACKEND: ${SEARCH_BACKEND:-postgres}
+  MEILI_URL: ${MEILI_URL:-http://meilisearch:7700}
+  MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-}
+  MEILI_TIMEOUT_SECONDS: ${MEILI_TIMEOUT_SECONDS:-3.0}
+  SEARCH_CACHE_TTL_SECONDS: ${SEARCH_CACHE_TTL_SECONDS:-15}
+  REDIS_GEO_KEY: ${REDIS_GEO_KEY:-kambhaau:shops:geo}
+  REDIS_GEO_TIMEOUT_SECONDS: ${REDIS_GEO_TIMEOUT_SECONDS:-0.2}
+  OSRM_BASE_URL: ${OSRM_BASE_URL:-http://osrm:5000}
+  OSRM_TIMEOUT_SECONDS: ${OSRM_TIMEOUT_SECONDS:-3.0}
+  ROUTING_PROVIDER: ${ROUTING_PROVIDER:-haversine}
+  GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  STALENESS_DAYS: ${STALENESS_DAYS:-14}
+  DEFAULT_RADIUS_KM: ${DEFAULT_RADIUS_KM:-3.0}
+  MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-10000000}
+  ALLOWED_AUDIO_TYPES: ${ALLOWED_AUDIO_TYPES:-audio/webm,audio/mp4,audio/ogg,audio/mpeg,audio/wav}
+  ALLOWED_IMAGE_TYPES: ${ALLOWED_IMAGE_TYPES:-image/jpeg,image/png,image/webp,image/heic}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  GUNICORN_WORKERS: ${GUNICORN_WORKERS:-3}
+  DB_POOL_ENABLED: ${DB_POOL_ENABLED:-true}
+  DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+  DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-5}
+  DB_POOL_TIMEOUT_SECONDS: ${DB_POOL_TIMEOUT_SECONDS:-30}
+  DB_REPLICA_POOL_SIZE: ${DB_REPLICA_POOL_SIZE:-5}
+  DB_REPLICA_MAX_OVERFLOW: ${DB_REPLICA_MAX_OVERFLOW:-5}
+  CONN_MAX_AGE: ${CONN_MAX_AGE:-60}
+  SECURE_SSL_REDIRECT: ${SECURE_SSL_REDIRECT:-true}
+  SECURE_HSTS_SECONDS: ${SECURE_HSTS_SECONDS:-31536000}
+
+services:
+  postgres-primary:
+    build:
+      context: ./ops/postgres
+    image: kambhaau/postgres:16-pgvector-postgis
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=5
+      - -c
+      - max_replication_slots=5
+      - -c
+      - hot_standby=on
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kambhaau}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-kambhaau}
+      POSTGRES_REPLICATION_USER: ${POSTGRES_REPLICATION_USER:-replicator}
+      POSTGRES_REPLICATION_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD:?set POSTGRES_REPLICATION_PASSWORD in .env}
+    ports:
+      # Bound to loopback: the app reaches Postgres over the Compose network.
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./ops/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kambhaau} -d ${POSTGRES_DB:-kambhaau}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  postgres-replica:
+    build:
+      context: ./ops/postgres
+    image: kambhaau/postgres:16-pgvector-postgis
+    profiles: ["replica"]
+    restart: unless-stopped
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    entrypoint: ["/usr/local/bin/kambhaau-replica-entrypoint.sh"]
+    environment:
+      POSTGRES_PRIMARY_HOST: postgres-primary
+      POSTGRES_PRIMARY_PORT: "5432"
+      POSTGRES_REPLICATION_USER: ${POSTGRES_REPLICATION_USER:-replicator}
+      POSTGRES_REPLICATION_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD:?set POSTGRES_REPLICATION_PASSWORD in .env}
+      PGPASSFILE: /var/lib/postgresql/.pgpass
+    ports:
+      - "127.0.0.1:${POSTGRES_REPLICA_HOST_PORT:-5433}:5432"
+    volumes:
+      - postgres_replica_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kambhaau} -d ${POSTGRES_DB:-kambhaau}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: kambhaau/web:local
+    restart: unless-stopped
+    environment: *app-env
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${WEB_HOST_PORT:-8000}:8000"
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["caddy"]
+    restart: unless-stopped
+    environment:
+      CADDY_DOMAIN: ${CADDY_DOMAIN:-localhost}
+      CADDY_EMAIL: ${CADDY_EMAIL:-admin@example.com}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - web
+
+volumes:
+  postgres_data:
+  postgres_replica_data:
+  redis_data:
+  caddy_data:
+  caddy_config:

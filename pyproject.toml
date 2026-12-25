@@ -1,0 +1,15 @@
+[project]
+name = "kambhaau-django"
+version = "0.1.0"
+description = "KamBhaau grocery price-discovery backend (Django + DRF)"
+requires-python = ">=3.12"
+dynamic = ["dependencies"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "config.settings.test"
+python_files = ["test_*.py"]
+testpaths = ["tests"]
+addopts = "-q"

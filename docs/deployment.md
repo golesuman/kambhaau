@@ -1,0 +1,327 @@
+# Deployment runbook
+
+This repository ships the deployment files for a single-VPS Docker Compose
+deployment with GitHub Actions CI/deploy workflows:
+
+- `.github/workflows/ci.yml` — checks, tests, shell syntax, Compose validation
+- `.github/workflows/deploy.yml` — SSH deploy on push to `main` / manual dispatch
+- `scripts/server-bootstrap.sh` — one-time, idempotent server bootstrap (owner-run)
+- `scripts/deploy.sh` — idempotent server-side deploy
+- `Dockerfile`, `docker-compose.yml`, `Caddyfile`, `ops/postgres/*`
+- `.env.example`, `.env.production.example`
+
+> **Nothing was hosted, pushed, or SSHed when this repository was prepared.**
+> Every command below is written for the owner to run.
+
+## 1. Create the GitHub repository and push
+
+From the developer machine (owner runs these manually):
+
+```sh
+cd kambhaau-django
+git init -b main                 # already done if you received a local repo
+git add .
+git commit -m "Initial commit"
+# create an empty repo named kambhaau-django on GitHub, then:
+git remote add origin git@github.com:<owner>/kambhaau-django.git
+git push -u origin main
+```
+
+`.gitignore` excludes `.env`, `.env.*` (except the two examples), `.venv/`,
+`db.sqlite3`, caches, and `staticfiles/`. No secrets are committed.
+
+## 2. Add the server SSH deploy key (read-only) to GitHub
+
+`scripts/server-bootstrap.sh` creates an ed25519 key on the server at
+`~<deploy-user>/.ssh/kambhaau_deploy` and prints its public key. Add that public
+key in GitHub under **Repository → Settings → Deploy keys → Add deploy key**,
+leave "Allow write access" unchecked. This key lets the server fetch `main`.
+
+Separately, the GitHub Actions runner authenticates to the server with a
+dedicated SSH key pair; the public half goes into the server's
+`~<deploy-user>/.ssh/authorized_keys` (or your cloud provider's SSH key setting)
+and the private half becomes the `SERVER_SSH_KEY` secret (step 6).
+
+## 3. One-time server bootstrap via SSH from your machine
+
+On a fresh Debian/Ubuntu VPS, as root (run once manually; it is idempotent):
+
+```sh
+ssh root@<SERVER_HOST>
+# on the server:
+apt-get update && apt-get install -y git curl ca-certificates openssl
+git clone https://github.com/<owner>/kambhaau-django.git /root/kambhaau-bootstrap
+cd /root/kambhaau-bootstrap
+REPO_URL=git@github.com:<owner>/kambhaau-django.git \
+APP_DIR=/opt/kambhaau-django \
+DEPLOY_USER=ubuntu \
+./scripts/server-bootstrap.sh
+```
+
+What it does:
+
+1. `apt-get` installs `docker.io` (falls back to `https://get.docker.com` if
+   unavailable), a Compose plugin (`docker-compose-v2` / `docker-compose-plugin`
+   / `docker-compose` fallback), `git`, `openssl`, `ufw`; enables Docker.
+2. `ufw` allows OpenSSH, 80/tcp, 443/tcp and enables the firewall.
+3. Adds `DEPLOY_USER` to the `docker` group (log out/in for the group to apply).
+4. Generates/keeps `~<DEPLOY_USER>/.ssh/kambhaau_deploy` and adds a
+   `Host github.com` block with `IdentityFile` to `~<DEPLOY_USER>/.ssh/config`,
+   then prints the public key. Re-runs keep the existing key.
+5. Clones `REPO_URL` into `APP_DIR` when `APP_DIR/.git` is absent (re-runs skip).
+6. If `APP_DIR/.env` is missing, copies `.env.production.example` → `.env` and
+   replaces `POSTGRES_PASSWORD`, `DJANGO_SECRET_KEY`, `ADMIN_TOKEN`, and
+   `POSTGRES_REPLICATION_PASSWORD` with `openssl rand -hex` secrets. **An existing
+   `.env` is never overwritten.**
+
+If the clone step fails because the deploy key was not yet added to GitHub, add
+the printed key and re-run the script (or `git clone` manually as `DEPLOY_USER`).
+
+## 4. Fill the server `.env`
+
+Edit `/opt/kambhaau-django/.env` and set at least:
+
+- `DJANGO_ALLOWED_HOSTS=<your.domain>,127.0.0.1,localhost` (keep `127.0.0.1`
+  and `localhost` so container and deploy health probes pass)
+- `CORS_ORIGINS=https://<your.domain>` (or your frontend origin)
+- `CADDY_DOMAIN=<your.domain>`, `CADDY_EMAIL=<you@example.com>`
+- keep `DJANGO_SECRET_KEY`, `ADMIN_TOKEN`, `POSTGRES_PASSWORD`,
+  `POSTGRES_REPLICATION_PASSWORD` from bootstrap (store them in your password
+  manager; the `CHANGE-ME` prefix is rejected by production settings if left in)
+- optional: `ENABLE_REPLICA=1` and `POSTGRES_REPLICA_HOST=postgres-replica` for
+  the demo read replica (see "Read replica operations" below)
+
+`chmod 600 .env`; the file is gitignored so `git reset --hard origin/main` never
+touches it. Never commit `.env`.
+
+## 5. DNS, firewall, and Caddy HTTPS
+
+- Create a DNS **A** record for `<your.domain>` pointing at the server's public IP.
+- Allow inbound 80/443 (and your SSH port) in the cloud provider's firewall/security
+  group (ufw is already configured by bootstrap).
+- Start the optional TLS proxy once DNS resolves:
+
+  ```sh
+  cd /opt/kambhaau-django
+  docker compose --profile caddy up -d --build
+  ```
+
+  Caddy reads `CADDY_DOMAIN` / `CADDY_EMAIL`, obtains a Let's Encrypt certificate
+  automatically for a public DNS name, and proxies `/health` and `/api/*` to
+  `web:8000`. With `CADDY_DOMAIN=localhost` it serves plain HTTP without ACME.
+
+- Production settings default `SECURE_SSL_REDIRECT=true` and treat
+  `X-Forwarded-Proto: https` (set by Caddy) as secure. If you terminate TLS
+  elsewhere or test without TLS, set `SECURE_SSL_REDIRECT=false` in `.env`.
+
+## 6. GitHub Secrets and Variables
+
+Configure under **Repository → Settings → Secrets and variables → Actions**.
+Create an Environment named `production` (used by `deploy.yml`) and scope the
+secrets/variables there if you prefer. Values are never printed by the workflow.
+
+| Kind | Name | Required | Used for |
+| --- | --- | --- | --- |
+| Secret | `SERVER_HOST` | yes | server hostname/IP for SSH |
+| Secret | `SERVER_USER` | yes | SSH deploy user (needs docker access) |
+| Secret | `SERVER_SSH_KEY` | yes | private SSH key (written to `$RUNNER_TEMP/deploy_key`, mode 600, removed on exit) |
+| Secret | `SERVER_PORT` | no | SSH port; defaults to `22` |
+| Variable | `APP_URL` | recommended | `environment.url` and public `GET <APP_URL>/health` check; skipped with a notice when unset |
+| Variable | `APP_DIR` | no | checkout path; defaults to `/opt/kambhaau-django`; must be an absolute path without spaces |
+
+`deploy.yml` validates that the required secrets are non-empty and emits a clear
+`::error::Missing required secret: ...` message before attempting SSH. Host keys
+are collected at deploy time with `ssh-keyscan -p <port> -H <host>` and
+`StrictHostKeyChecking=yes` is enforced.
+
+The read replica is enabled on the server side in `.env` (`ENABLE_REPLICA=1`,
+`POSTGRES_REPLICA_HOST=postgres-replica`); `scripts/deploy.sh` reads
+`ENABLE_REPLICA` from the environment or `.env` and adds `--profile replica`.
+No extra workflow secret/variable is required.
+
+## 7. Trigger a deploy
+
+- Push to `main` (e.g. merge a PR), or
+- **Actions → Deploy → Run workflow** (`workflow_dispatch`).
+
+`deploy.yml` runs with `concurrency: production` (`cancel-in-progress: false`),
+then over SSH as `SERVER_USER`:
+
+```sh
+cd "$APP_DIR"
+git fetch --prune origin main
+git checkout main || git checkout -B main origin/main
+git reset --hard origin/main      # tracked files only; .env is gitignored and untouched
+chmod +x scripts/deploy.sh
+./scripts/deploy.sh
+```
+
+`scripts/deploy.sh` (idempotent):
+
+1. `docker compose pull redis` / `pull postgres-primary` (best effort; the
+   PostgreSQL image is built locally from `ops/postgres`).
+2. `docker compose up -d --build postgres-primary redis` (plus `--profile replica`
+   when `ENABLE_REPLICA=1`).
+3. `docker compose run --rm web python manage.py migrate --noinput` — primary
+   only (`default`); the replica receives schema through WAL replay.
+4. `docker compose up -d --build` for the remaining services (`web`; `caddy` if
+   started separately with its profile).
+5. `docker compose ps`, then a loopback `/health` probe on `127.0.0.1:${WEB_HOST_PORT}`
+   with `X-Forwarded-Proto: https` (expects HTTP 200; prints `web` logs on failure).
+6. When `ENABLE_REPLICA=1`, queries
+   `SELECT client_addr, state, sync_state FROM pg_stat_replication;` on the
+   primary (5 attempts), prints the result, and **warns** (does not fail) if no
+   standby is streaming yet.
+
+## 8. Verify
+
+```sh
+curl -fsS https://<your.domain>/health          # {"status":"ok"} through Caddy
+curl -fsS http://127.0.0.1:8000/health \
+  -H 'X-Forwarded-Proto: https'                 # loopback probe on the server
+cd /opt/kambhaau-django
+docker compose ps
+docker compose logs --tail=100 web
+docker compose exec web python manage.py seed_staples --dry-run   # 150 / 10 / 1500
+docker compose exec web python manage.py seed_staples             # load pilot data
+```
+
+## 9. Rollback
+
+- Application rollback (preferred for this repo's workflow): revert the bad
+  commit on `main` (`git revert <sha>` and push) so the normal deploy path runs.
+- Emergency server-side rollback:
+
+  ```sh
+  cd /opt/kambhaau-django
+  git fetch origin
+  git checkout <previous-good-sha>
+  ./scripts/deploy.sh
+  ```
+
+  The next push to `main` will reset the checkout back to `origin/main`.
+- Database: migrations are forward-only in production. `0002_postgres_objects`
+  has a vendor-guarded reverse, but reversing a migration that dropped/rewrote
+  data is risky — prefer a forward fix migration. Take a `pg_dump` backup before
+  risky releases:
+
+  ```sh
+  docker compose exec -T postgres-primary sh -c \
+    'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > backup-$(date +%F).dump
+  ```
+
+## Read replica operations
+
+### Bring-up (demo, same server)
+
+The replication role and `pg_hba.conf` entry are created **only on a fresh
+primary data directory** by `ops/postgres/init/002-primary-replication.sh`, which
+needs `POSTGRES_REPLICATION_PASSWORD` (bootstrap-generated).
+
+```sh
+cd /opt/kambhaau-django
+
+# Fresh primary + standby
+docker compose --profile replica up -d --build postgres-primary redis postgres-replica
+
+# Verify streaming from the primary:
+docker compose exec postgres-primary sh -c \
+  'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT client_addr, state, sync_state FROM pg_stat_replication;"'
+
+# Verify the standby is in recovery and measure lag:
+docker compose exec postgres-replica sh -c \
+  'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT status, sender_host, last_msg_receipt_time FROM pg_stat_wal_receiver;" -c "SELECT now() - pg_last_xact_replay_timestamp() AS replay_lag, pg_is_in_recovery();"'
+
+# Enable app reads from the standby in .env, then redeploy:
+#   ENABLE_REPLICA=1
+#   POSTGRES_REPLICA_HOST=postgres-replica
+./scripts/deploy.sh
+```
+
+On startup `ops/postgres/replica-entrypoint.sh` waits for the primary, writes a
+0600 `PGPASSFILE`, runs `pg_basebackup -h postgres-primary -U replicator -D $PGDATA
+-Fp -Xs -P -R` only when `$PGDATA/PG_VERSION` is absent, and then starts
+PostgreSQL (`hot_standby=on`). Restarts reuse the existing data directory.
+
+**Existing primary volume without the replication role?** Init scripts do not
+re-run. Run once as the superuser and reload:
+
+```sh
+docker compose exec postgres-primary sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" <<SQL
+CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD '"'"'<POSTGRES_REPLICATION_PASSWORD>'"'"';
+SQL'
+# append once to pg_hba.conf then reload:
+#   host replication replicator all scram-sha-256
+docker compose exec postgres-primary psql -U "$POSTGRES_USER" -c "SELECT pg_reload_conf();"
+```
+
+Then start `postgres-replica` (it creates the standby from scratch). If a
+previous half-initialised replica volume exists, remove it first:
+`docker compose --profile replica rm -sf postgres-replica && docker volume rm kambhaau-django_postgres_replica_data`
+(adjust the project name prefix from `docker volume ls`).
+
+### Production (separate / managed standby)
+
+With both `POSTGRES_HOST` and `POSTGRES_REPLICA_HOST` pointing at real endpoints:
+- primary: run migrations and all writes; ensure the replication role/pg_hba (or
+  provider setting) allows the standby to stream;
+- replica: a provider-managed read replica / standby endpoint reachable with the
+  `POSTGRES_REPLICA_*` credentials;
+- no code changes: `config.settings.production` adds the alias and router when
+  `POSTGRES_REPLICA_HOST` is set, and `scripts/deploy.sh`'s local `postgres-replica`
+  profile is only needed for the Compose demo (do not set `ENABLE_REPLICA=1` if
+  using a managed standby).
+
+### Manual promotion (if the primary is lost)
+
+1. Stop writers: `docker compose stop web` (and `caddy` if used).
+2. Promote the standby:
+
+   ```sh
+   docker compose exec postgres-replica sh -c \
+     'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT pg_promote();"'
+   # confirm: SELECT pg_is_in_recovery();  -- should be false
+   ```
+
+   (`pg_ctl promote -D "$PGDATA"` inside the container is equivalent.)
+3. Repoint env: set `POSTGRES_HOST=postgres-replica`, `POSTGRES_REPLICA_HOST=`
+   (and either drop `ENABLE_REPLICA` or start building a new standby), then
+   `./scripts/deploy.sh`.
+4. Rebuild the old primary as the new replica **carefully**: do not simply start
+   it — it may have diverged. The safe path is to discard its data volume and
+   run `pg_basebackup` from the new primary (the replica entrypoint does this on
+   an empty `PGDATA`). Using `pg_rewind` is possible but only when the old
+   primary was shut down cleanly and you understand the WAL timeline; when in
+   doubt, rebuild from base backup. Any transactions not replicated before the
+   failure are lost.
+
+### Rollback note
+
+Rolling back the app after enabling replica reads is just redeploying the
+previous commit; the router keeps working. To go back to a single database
+immediately, remove `POSTGRES_REPLICA_HOST` from `.env` (and `ENABLE_REPLICA=1`)
+and redeploy — the app stops routing reads to the standby.
+
+### Replica troubleshooting
+
+| Symptom | Likely cause / fix |
+| --- | --- |
+| `WARNING: no streaming replica reported` after deploy | replica still booting or `pg_basebackup` failed: `docker compose --profile replica logs postgres-replica`; confirm env has `ENABLE_REPLICA=1` and app env has `POSTGRES_REPLICA_HOST=postgres-replica` |
+| `pg_basebackup: error: connection to server ... FATAL: password authentication failed` | `POSTGRES_REPLICATION_PASSWORD` in the server `.env` differs from the role created on the primary (init script only runs on fresh volumes) or `pg_hba.conf` lacks the `host replication` line |
+| `replication slot` / disk growth | this setup creates **no** replication slots (standby streams without one). If you add slots, monitor `pg_replication_slots` and set `max_slot_wal_keep_size`; a dead slot can pin WAL and fill the disk |
+| Standby stuck, "requested WAL segment ... has already been removed" | replica was offline too long; stop it, remove `postgres_replica_data` volume, start it again to re-run `pg_basebackup` |
+| Replica connects as wrong user / database missing | base backup copies roles and databases from the primary; the `POSTGRES_REPLICA_USER`/`PASSWORD` are only for app reads on the promoted/new primary — keep the primary's `POSTGRES_USER` password in sync |
+
+## 10. Troubleshooting (deploy pipeline)
+
+| Symptom | Cause / fix |
+| --- | --- |
+| `Host key verification failed` | server host key changed or `ssh-keyscan` could not reach the host on `SERVER_PORT`; verify port/firewall and that the host is reachable from GitHub-hosted runners |
+| `Permission denied (publickey)` | `SERVER_SSH_KEY` does not match a key in `~<SERVER_USER>/.ssh/authorized_keys`; check `SERVER_USER`, key type, and that the private key includes its header/footer |
+| `permission denied while trying to connect to the Docker daemon socket` | user not in `docker` group or session not refreshed after `usermod`: re-login over SSH (or run deploy as root) |
+| `ERROR: missing .env` from `deploy.sh` | run bootstrap or create `.env` from `.env.production.example` on the server |
+| `DJANGO_SECRET_KEY ... placeholders are rejected` in `web` logs | `.env` still has `CHANGE-ME` values; fill real secrets (bootstrap generates them) |
+| Port already allocated | change `WEB_HOST_PORT`, `POSTGRES_HOST_PORT`, `REDIS_HOST_PORT`, `POSTGRES_REPLICA_HOST_PORT` in `.env`; Caddy needs host 80/443 free |
+| `docker compose --profile replica config` vs runtime mismatch | profile not active: `ENABLE_REPLICA=1` was not set or `docker compose` was run without `--profile replica` |
+| Health probe fails after deploy | `docker compose logs --tail=100 web`; common causes: DB not healthy, migration error, `DJANGO_ALLOWED_HOSTS` missing the host, `SECURE_SSL_REDIRECT=true` without the proxy header |
+| GitHub Actions skips public health check | `vars.APP_URL` is unset (expected notice); set the repository/environment variable to enable the final curl |

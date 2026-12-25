@@ -1,0 +1,98 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: production
+      url: ${{ vars.APP_URL }}
+    steps:
+      - name: Validate deployment configuration
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT || '22' }}
+          APP_DIR: ${{ vars.APP_DIR }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in SERVER_HOST SERVER_USER SERVER_SSH_KEY; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing required secret: ${name}"
+              missing=1
+            fi
+          done
+          if ! printf '%s' "${SERVER_PORT:-}" | grep -qE '^[0-9]+$'; then
+            echo "::error::secrets.SERVER_PORT must be a numeric port (or unset to default to 22)"
+            missing=1
+          fi
+          if [ -n "${APP_DIR:-}" ] && ! printf '%s' "$APP_DIR" | grep -qE '^/[A-Za-z0-9._/-]+$'; then
+            echo "::error::vars.APP_DIR must be an absolute path without spaces or special characters"
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Deployment target: ${SERVER_USER}@${SERVER_HOST}:${SERVER_PORT} (dir: ${APP_DIR:-/opt/kambhaau-django})"
+
+      - name: Deploy over SSH
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT || '22' }}
+          APP_DIR: ${{ vars.APP_DIR || '/opt/kambhaau-django' }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$APP_DIR" | grep -qE '^/[A-Za-z0-9._/-]+$'; then
+            echo "::error::vars.APP_DIR must be an absolute path without spaces or special characters"
+            exit 1
+          fi
+          umask 077
+          KEY_FILE="${RUNNER_TEMP}/deploy_key"
+          trap 'rm -f "${KEY_FILE}"' EXIT
+          printf '%s\n' "$SERVER_SSH_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          mkdir -p "${HOME}/.ssh"
+          chmod 700 "${HOME}/.ssh"
+          ssh-keyscan -p "$SERVER_PORT" -H "$SERVER_HOST" >> "${HOME}/.ssh/known_hosts" 2>/dev/null
+          chmod 600 "${HOME}/.ssh/known_hosts"
+          ssh -i "$KEY_FILE" -p "$SERVER_PORT" \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "${SERVER_USER}@${SERVER_HOST}" \
+            APP_DIR="$APP_DIR" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          cd "$APP_DIR"
+          git fetch --prune origin main
+          git checkout main 2>/dev/null || git checkout -B main origin/main
+          # .env is gitignored, so resetting tracked files leaves server secrets untouched.
+          git reset --hard origin/main
+          chmod +x scripts/deploy.sh
+          ./scripts/deploy.sh
+          REMOTE
+
+      - name: Verify public health endpoint
+        if: ${{ vars.APP_URL != '' }}
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 10 --retry-delay 3 --retry-connrefused "${APP_URL%/}/health"
+
+      - name: Skip public health check when APP_URL is unset
+        if: ${{ vars.APP_URL == '' }}
+        run: echo "::notice::vars.APP_URL is not set; skipping the public /health check"

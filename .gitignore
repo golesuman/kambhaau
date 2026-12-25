@@ -1,0 +1,24 @@
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+!.env.production.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local database and collected static files
+db.sqlite3
+staticfiles/
+
+# Tooling and coverage output
+.coverage
+htmlcov/
+coverage/
+*.lcov

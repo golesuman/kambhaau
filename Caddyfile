@@ -1,0 +1,24 @@
+# With the default CADDY_DOMAIN=localhost Caddy serves plain HTTP and makes no
+# ACME request. Set CADDY_DOMAIN to a public DNS name pointing at this VPS for
+# automatic HTTPS. Start with: docker compose --profile caddy up -d
+{$CADDY_DOMAIN:localhost} {
+    encode zstd gzip
+
+    header {
+        X-Content-Type-Options nosniff
+        X-Frame-Options DENY
+        Referrer-Policy strict-origin-when-cross-origin
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        -Server
+    }
+
+    handle /health {
+        reverse_proxy web:8000
+    }
+
+    handle /api/* {
+        reverse_proxy web:8000
+    }
+
+    respond 404
+}
