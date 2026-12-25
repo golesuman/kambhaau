@@ -5,7 +5,9 @@ Measured on **2026-12-25** by running the checked-in harness
 behind a round-robin Caddy ingress, a PostgreSQL 16 primary with a streaming
 physical standby, and k6 v2.4.0 generating a mixed discovery/basket workload.
 All figures below are from that run (`perf/results/rate-*.json`,
-`perf/results/summary.txt`); nothing is extrapolated.
+`perf/results/summary.txt`, archived under `perf/results/full-sweep/`) plus a
+targeted rerun with CPU/memory sampling (`perf/results/stats-*.csv`,
+`perf/results/stats-summary.txt`); nothing is extrapolated.
 
 ## Headline
 
@@ -19,12 +21,16 @@ All figures below are from that run (`perf/results/rate-*.json`,
 | Web load distribution | web-1..4 served 15,234 / 15,511 / 15,437 / 15,275 request log lines (~24.8–25.2% each) |
 | Replica evidence | `pg_stat_replication.state = streaming`; standby `pg_is_in_recovery = t`; after load the standby showed 5 pooled connections last running `ST_DWithin` and 19 last running `to_tsquery` |
 | Topology | 4 × `web` (3 Gunicorn sync workers each = 12 workers) → Caddy round robin; Postgres 16 primary + streaming replica |
+| Bottleneck (measured) | **CPU, not memory**: host CPU 91.7% busy at 500 target and 94.9% at 750 (max interval 99.4–99.8%, load1 8–15); memory 7.7–8.0 GiB used of 11.4 GiB with 3.1–3.6 GiB still available and swap flat at 0.27 GiB. No container has CPU/memory limits; web containers average 0.8–0.9 core each, `postgres-replica` ~1.4 cores, and k6 + unrelated host work use ~2–2.3 cores outside the Compose project |
 
 Interpretation: in this configuration the stack holds sub-30 ms p95 through
 250 req/s, still completes every request at the 500 req/s target, and then
 saturates — the server's achieved throughput plateaus near 480–496 req/s while
 latency and k6 dropped iterations climb sharply. The 12 sync Gunicorn workers
-are the concurrency limit; requests queue once they are all busy.
+cap concurrent request processing at 12, so once the host CPUs are saturated
+(see [CPU and memory: measured saturation cause](#cpu-and-memory-measured-saturation-cause))
+requests queue and latency climbs; the measured cause is host-wide CPU
+contention, not a container CPU quota or memory pressure.
 
 ## Environment and topology
 
@@ -122,8 +128,9 @@ Custom k6 trend metrics recorded in `perf/load.js`, milliseconds:
 | `shops_nearby` | 203.4 | 300.1 |
 | `basket_optimize` | 220.2 | 330.6 |
 
-Even `/health` jumps to ~197 ms p95 at this step, which confirms the queueing
-is at the shared Gunicorn worker pool / ingress rather than in one SQL path.
+Even `/health` jumps to ~197 ms p95 at this step, which shows the queueing is
+shared across the stack (CPU contention and worker/ingress queueing) rather
+than in one SQL path.
 
 ### Per-endpoint latency across all steps (ms, p95/p99)
 
@@ -136,6 +143,129 @@ is at the shared Gunicorn worker pool / ingress rather than in one SQL path.
 | 1000 | 3663.6 / 4041.5 | 3585.3 / 4077.2 | 3705.0 / 4169.1 | 3641.9 / 4108.7 | 3618.5 / 4078.8 | 3742.7 / 4138.0 |
 | 1250 | 4025.7 / 4185.9 | 4041.0 / 4193.3 | 4077.4 / 4213.1 | 4091.3 / 4215.9 | 4064.6 / 4210.1 | 4046.0 / 4224.9 |
 | 1500 | 3995.5 / 4128.9 | 4013.2 / 4212.9 | 4052.2 / 4275.2 | 4035.5 / 4211.0 | 3996.5 / 4184.5 | 4017.7 / 4194.0 |
+
+## CPU and memory: measured saturation cause
+
+`perf/stats.sh` was run around each of three steps (250 baseline, 500 knee,
+750 saturated; 20 s each) on the same topology: every ~2 s it samples
+`docker stats --no-stream` for all 8 project containers (`web-1..4`,
+`postgres-primary-1`, `postgres-replica-1`, `redis-1`, `caddy-1`), plus
+`/proc/stat`, `/proc/loadavg`, `/proc/meminfo`, top host processes via `ps`,
+and one-time cgroup/HostConfig CPU/memory limits. Raw CSVs and the
+`perf/summarize_stats.py` output are kept under `perf/results/` (gitignored).
+Docker `stats` CPU% is percent of **one core** (100% = 1 core; 800% = all 8
+logical CPUs on this host).
+
+Sampled steps (same 0.00% failure rate as the full sweep):
+
+| Target | Achieved req/s | Failed % | Dropped | p50 (ms) | p95 (ms) | p99 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 250 | 250.0 | 0.00 | 0 | 7.3 | 17.5 | 24.5 |
+| 500 | 496.2 | 0.00 | 11 | 53.8 | 365.2 | 648.9 |
+| 750 | 456.3 | 0.00 | 4,841 | 1,267.6 | 3,445.4 | 3,623.1 |
+
+The ~496 req/s ceiling at the 500 target reproduces the unsampled sweep
+(496.1 req/s, p95 211 ms, 0 dropped). The sampled run has slightly higher tail
+latency and 11/10,000 dropped iterations at 500 because the `docker stats`
+sampling itself and varying background host CPU load compete for the same 8
+logical CPUs on this shared machine; under the strict zero-dropped criterion
+the sampled run's only clean step is 250. The throughput ceiling and the
+saturation cause are unchanged.
+
+### Host CPU, load and memory
+
+| Target | Host CPU busy (overall / avg interval / max interval) | Load1 avg / max | Memory used avg / max | Available min | Swap used |
+| ---: | --- | --- | --- | --- | --- |
+| 250 | 43.9% / 43.9% / 64.1% | 5.13 / 5.72 | 7.69 / 7.74 GiB | 3.67 GiB | 0.27 GiB (flat) |
+| 500 | **91.7%** / 91.6% / **99.4%** | 8.11 / 9.26 | 7.70 / 7.77 GiB | 3.64 GiB | 0.27 GiB (flat) |
+| 750 | **94.9%** / 94.7% / **99.8%** | 13.01 / 15.13 | 8.01 / 8.30 GiB | 3.11 GiB | 0.27 GiB (flat) |
+
+The host has 8 logical CPUs and 11.4 GiB RAM (4 GiB swap). "Busy" comes from
+the `/proc/stat` deltas between the first/last samples (overall) and
+consecutive samples (avg/max interval). Swap usage was constant at 0.27 GiB
+(~287 MB) in every sample of every step — baseline system usage, not growth —
+and at least 3.1 GiB of RAM stayed available, so there was no memory pressure
+or OOM.
+
+### Per-container CPU and memory (Docker stats; 100% = one CPU core)
+
+Average / max CPU% over the step samples; memory in MiB.
+
+| Container | 250 avg CPU% | 500 avg / max CPU% | 750 avg / max CPU% | 500 mem avg / max | 750 mem avg / max |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| web-1 | 29.8 | 82.4 / 108.9 | 84.2 / 132.4 | 165.2 / 167.4 | 171.1 / 182.3 |
+| web-2 | 29.3 | 81.2 / 109.0 | 88.2 / 141.1 | 164.9 / 166.6 | 170.4 / 181.4 |
+| web-3 | 30.2 | 86.2 / 116.6 | 86.8 / 137.9 | 165.1 / 167.3 | 170.0 / 181.2 |
+| web-4 | 36.2 | 85.3 / 116.6 | 80.9 / 119.5 | 165.1 / 166.4 | 168.4 / 169.7 |
+| postgres-replica-1 | 49.0 | **141.2 / 185.7** | **138.6 / 192.6** | 304.9 / 305.1 | 305.1 / 307.6 |
+| postgres-primary-1 | 1.6 | 2.5 / 12.3 | 2.3 / 13.2 | 40.4 / 43.6 | 40.1 / 40.1 |
+| caddy-1 | 31.2 | 56.7 / 70.8 | 47.9 / 61.5 | 33.8 / 39.3 | 122.1 / 170.7 |
+| redis-1 | 1.2 | 1.9 / 6.8 | 1.8 / 6.4 | 4.1 / 4.1 | 4.3 / 6.6 |
+| **sum of containers** | **208.6** (≈2.09 cores) | **537.4** avg / 646.6 max (≈5.37 / 6.47 cores) | **530.7** avg / 659.9 max (≈5.31 / 6.60 cores) | — | — |
+
+The four web containers together averaged 335.1% (≈3.35 cores) at the 500
+step and 340.1% (≈3.40 cores) at 750; `postgres-replica-1` was the hottest
+single container at ~1.39–1.41 cores average (peaking at 1.86–1.93 cores),
+while `postgres-primary-1` stayed idle (~0.02 cores) because reads route to
+the replica. Caddy grew from ~34 MiB RSS at 500 to ~122 MiB average (171 MiB
+max) at 750 as requests queued; still negligible.
+
+### Are container CPU limits being hit? No
+
+- `docker inspect`: every container has `NanoCpus=0`, `CpuQuota=0`,
+  `CpuPeriod=0`, `Memory=0`, `MemorySwap=0` — `docker-compose.perf.yml` sets no
+  `cpus`/`mem_limit`.
+- cgroup v2: every container has `cpu.max = "max 100000"` (no bandwidth quota),
+  `memory.max = "max"` (no memory limit), `cpuset.cpus.effective = 0-7`,
+  matching host `nproc = 8`.
+- So each container could use up to 8 cores before a cgroup limit stops it;
+  the web containers averaged 0.81–0.88 core each and peaked at 1.09–1.17
+  cores at the 500 target and 1.19–1.41 cores at 750. They were **not**
+  throttled by a per-container CPU limit.
+- Host-wide, `/proc/stat` shows 91.7% busy at 500 and 94.9% at 750, with
+  run-queue load1 at 8.1–9.3 and 13.0–15.1 on 8 logical CPUs.
+
+### Where the host CPU goes
+
+Sum of project-container CPU% vs measured host capacity:
+
+| Target | Project containers avg CPU% | Share of 8-core host | Host busy (overall) | Outside project containers | Approx. cores outside |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 250 | 208.6% (2.09 cores) | 26.1% | 43.9% | 17.8% | ~1.4 cores |
+| 500 | 537.4% (5.37 cores) | 67.2% | 91.7% | 24.5% | ~2.0 cores |
+| 750 | 530.7% (5.31 cores) | 66.3% | 94.9% | 28.5% | ~2.3 cores |
+
+The remainder is k6 (running on the host, outside the Compose project) plus
+other unrelated host processes/containers. `ps %CPU` is a lifetime average, so
+it is only indicative: k6 peaked at 89.0% at the 500 step and 157.0% at 750,
+and other host work was visible throughout (e.g. `opencode` ~15%,
+`gnome-terminal` ~12%, and other containers such as the unrelated RabbitMQ
+`beam.smp` appearing in samples).
+
+### Conclusion: CPU-bound, not memory-bound
+
+- **Memory is not the bottleneck**: host RAM used stayed at 7.7–8.0 GiB of
+  11.4 GiB with 3.1–3.6 GiB still available; swap was flat at 0.27 GiB
+  (baseline); the largest container RSS is `postgres-replica` at ~305 MiB; no
+  memory limit exists or was approached; no OOM or container restart happened.
+- **CPU is the bottleneck, at host level**: all 8 logical CPUs were
+  effectively saturated — 91.7% busy at the 500 target, 94.9% at 750 (max
+  interval 99.4–99.8%, run queue 8–15). The project's containers used
+  ~5.3–5.4 cores: web Gunicorn containers ~3.35–3.40 cores total across four
+  containers (~0.81–0.88 core each), **`postgres-replica` ~1.39–1.41 cores**
+  (the hottest single container, peaking at 1.86–1.93), Caddy ~0.5–0.6, primary
+  and Redis ~0.02 each. The remaining ~2.0–2.3 cores went to k6 and unrelated
+  host processes/containers.
+- Both the web tier **and** the read replica are doing real CPU work; the
+  single hottest component is the PostgreSQL streaming standby, not a web
+  container. The web containers have no CPU limits and stayed below one core
+  on average each, so the earlier "12 sync workers alone" explanation is too
+  simple: the 12 workers cap concurrent request handling and contribute to
+  queueing, but measured saturation comes from the sum of web + replica +
+  Caddy + co-located k6 + unrelated host CPU load exceeding these 8 logical
+  CPUs. Moving k6 (and unrelated host workloads) off the host would free
+  ~2–3 cores and likely raise the ceiling; on a dedicated 8-vCPU host the same
+  stack should also do better.
 
 ## Verification evidence from the run
 
@@ -170,12 +300,19 @@ is at the shared Gunicorn worker pool / ingress rather than in one SQL path.
   cache also absorbs a large share of repeated popular queries.
 - **Shared host / co-located generator**: k6, Caddy, both PostgreSQL nodes,
   Redis and all web containers ran on the same 8 logical CPUs of a developer
-  laptop with unrelated containers also running. This is an indicative,
-  reproducible smoke benchmark, not a dedicated-hardware capacity guarantee or
-  a production sizing basis. In particular, the k6 generator competes for CPU
-  and its dropped iterations at 750+ req/s reflect both server saturation and
-  generator limits; the server-side throughput plateau (~478–496 req/s) and
-  the uniform jump in `/health` latency confirm genuine server saturation.
+  laptop with unrelated containers/processes also running. This is an
+  indicative, reproducible smoke benchmark, not a dedicated-hardware capacity
+  guarantee or a production sizing basis. Measured host CPU was already
+  91.7% busy at 500 target and 94.9% at 750, of which ~2.0–2.3 cores were
+  outside the Compose project (k6 plus unrelated host work), so the ceiling
+  here is partly an artifact of the shared host and co-located generator.
+- **Sampling overhead / run-to-run variance**: `COLLECT_STATS=1` adds a
+  `docker stats --no-stream` call every ~2 s and extra host work; the sampled
+  500 step therefore showed 11 dropped iterations and p95 365 ms / p99 649 ms
+  versus the unsampled sweep's 0 dropped, p95 211 ms / p99 313 ms, while both
+  runs hit the same ~496 req/s ceiling. `ps %CPU` in the stats output is a
+  lifetime average (not instantaneous), so use the `/proc/stat` host CPU and
+  Docker stats samples for quantitative claims.
 - **Replica on the same host**: streaming replication is local (sub-ms lag);
   cross-host replication lag, network latency and failover behavior are not
   measured here. PgBouncer/Patroni are out of scope.
@@ -191,7 +328,10 @@ is at the shared Gunicorn worker pool / ingress rather than in one SQL path.
 - **Replica read split**: `pg_stat_activity` snapshot confirms reads hit the
   standby but does not quantify the primary/replica split per endpoint.
 - **Short steps**: 20 s per rate step with a 5 s warm-up; no multi-hour soak
-  or memory-growth test. Plain HTTP on loopback; no TLS handshake cost.
+  or memory-growth test. Swap stayed flat at its 0.27 GiB baseline and no
+  memory pressure appeared in the sampled steps, but a soak could still reveal
+  leaks (e.g. Caddy's RSS jump at 750 as requests queued). Plain HTTP on
+  loopback; no TLS handshake cost.
 
 ## Reproduce
 
@@ -203,8 +343,13 @@ is at the shared Gunicorn worker pool / ingress rather than in one SQL path.
 RATES="250 500 750" STEP_DURATION=15 WEB_REPLICAS=4 ./perf/run-load.sh
 KEEP_PERF=1 ./perf/run-load.sh          # keep stack + .env.perf for inspection
 
-# Re-print the summary table from the saved k6 JSON files
+# Targeted steps with container + host CPU/memory sampling every ~2s
+# (writes perf/results/stats-<rate>-{containers,host,limits}.csv + stats-summary.txt)
+COLLECT_STATS=1 RATES="250 500 750" STEP_DURATION=20 ./perf/run-load.sh
+
+# Re-print summaries from the saved files
 python3 perf/summarize.py perf/results/rate-*.json
+python3 perf/summarize_stats.py perf/results/stats-500 perf/results/stats-750
 ```
 
 Requirements: Docker daemon, `k6` (on `PATH` or `~/.local/bin/k6`, override
@@ -231,5 +376,7 @@ Harness files:
 | `docker-compose.perf.yml` | Compose override: host ports removed on `web` for scaling, Gunicorn workers and pool sizes, Caddy on `127.0.0.1:8080` with `perf/Caddyfile` |
 | `perf/Caddyfile` | Plain-HTTP round-robin `reverse_proxy web:8000` |
 | `perf/load.js` | k6 mixed workload (`constant-arrival-rate`, per-endpoint Trend metrics) |
-| `perf/run-load.sh` | Pure-shell orchestration: env generation, stack bring-up, replica readiness, sweep, evidence, teardown |
-| `perf/summarize.py` | Stdlib-only summariser for k6 `--summary-export` JSON |
+| `perf/run-load.sh` | Pure-shell orchestration: env generation, stack bring-up, replica readiness, sweep, optional `COLLECT_STATS=1` sampling, evidence, teardown |
+| `perf/summarize.py` | Stdlib-only summariser for k6 `--summary-export` JSON (`http_req_failed.value`, dropped iterations, per-endpoint p95/p99) |
+| `perf/stats.sh` | Pure-shell background sampler until SIGTERM: `docker stats --no-stream` for all project containers, `/proc/stat`/loadavg/meminfo, top `ps` processes, cgroup/HostConfig limits |
+| `perf/summarize_stats.py` | Stdlib-only parser for the `stats-*.csv` files: host CPU/load/memory and per-container CPU%/memory/limits |
